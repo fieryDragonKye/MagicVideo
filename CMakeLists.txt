@@ -10,6 +10,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(Qt6 6.11 REQUIRED COMPONENTS
     Core
     Gui
+    Multimedia
     Widgets
 )
 
@@ -17,11 +18,17 @@ qt_standard_project_setup()
 
 qt_add_executable(VideoMagic WIN32
     src/main.cpp
+    src/player/VideoPlayerController.cpp
+    src/player/VideoPlayerController.h
+)
+
+target_include_directories(VideoMagic PRIVATE
+    src
 )
 
 target_link_libraries(VideoMagic PRIVATE
     Qt6::Core
     Qt6::Gui
+    Qt6::Multimedia
     Qt6::Widgets
 )
-

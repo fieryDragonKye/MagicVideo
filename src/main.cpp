@@ -2,12 +2,15 @@
 #include <QMainWindow>
 #include <QTimer>
 
+#include "player/VideoPlayerController.h"
+
 int main(int argc, char *argv[])
 {
     QApplication application(argc, argv);
+    VideoPlayerController videoPlayerController(&application);
 
     QMainWindow window;
-    window.setWindowTitle(QStringLiteral("VideoMagic - 1A"));
+    window.setWindowTitle(QStringLiteral("VideoMagic - 1B"));
     window.resize(960, 600);
     window.show();
 
