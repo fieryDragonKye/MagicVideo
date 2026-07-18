@@ -26,6 +26,12 @@ Makefile
 *.lib
 *.pdb
 
+# FFmpeg 本地工具与临时文件
+third_party/ffmpeg/bin/*.exe
+third_party/ffmpeg/downloads/
+third_party/ffmpeg/staging/
+third_party/ffmpeg/*.zip
+
 # 临时文件和日志
 *.tmp
 *.log
