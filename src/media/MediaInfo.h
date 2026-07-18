@@ -8,7 +8,8 @@ enum class FrameCountSource
 {
     Unknown,
     Reported,
-    Estimated
+    Estimated,
+    Scanned
 };
 
 struct MediaInfo

@@ -1,5 +1,6 @@
 #include "ui/MainWindow.h"
 
+#include "media/MediaProbeService.h"
 #include "player/VideoPlayerController.h"
 
 #include <QComboBox>
@@ -23,6 +24,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStringList>
+#include <QTextStream>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QVideoWidget>
@@ -30,26 +32,38 @@
 #include <QDebug>
 #include <QtGlobal>
 
+#include <cstdio>
+
 namespace
 {
 constexpr int kProgressMaximum = 10000;
 constexpr int kDefaultVolume = 100;
+
+QString runtimeFfprobePath()
+{
+    return QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("tools/ffmpeg/bin/ffprobe.exe"));
+}
 }
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
     , m_playerController(new VideoPlayerController(this))
+    , m_mediaProbeService(new MediaProbeService(runtimeFfprobePath(), this))
 {
     setupUi();
     m_isStyleLoaded = loadStyleSheet();
     setupIcons();
     connectUi();
     connectPlayerController();
+    connectMediaProbeService();
 
     m_playerController->setVideoOutput(m_videoWidget);
     m_playerController->setVolume(m_volumeSlider->value());
+    resetMediaInfo();
     updatePlaybackControls();
     setupStartupVerification();
+    setupMediaUiVerification();
 }
 
 void MainWindow::openVideo()
@@ -64,22 +78,31 @@ void MainWindow::openVideo()
         return;
     }
 
+    loadVideoFile(videoPath);
+}
+
+bool MainWindow::loadVideoFile(const QString &videoPath)
+{
     const QFileInfo videoFile(videoPath);
     if (!videoFile.exists() || !videoFile.isFile() || !videoFile.isReadable()) {
         QMessageBox::warning(this, tr("无法打开视频"),
                              tr("所选文件不存在、不是普通文件或不可读。"));
-        return;
+        return false;
     }
 
     const QString absolutePath = videoFile.absoluteFilePath();
+    m_currentVideoPath = absolutePath;
     m_hasMedia = false;
     m_playbackState = QMediaPlayer::StoppedState;
     m_mediaStatus = QMediaPlayer::LoadingMedia;
     resetPlaybackInfo();
+    resetMediaInfo();
     m_pathEdit->setText(QDir::toNativeSeparators(absolutePath));
     setStatusText(tr("正在加载视频…"));
     updatePlaybackControls();
     m_playerController->loadVideo(absolutePath);
+    m_mediaProbeService->probe(absolutePath);
+    return true;
 }
 
 void MainWindow::playVideo()
@@ -263,6 +286,55 @@ void MainWindow::handleMediaError(QMediaPlayer::Error error, const QString &erro
     QMessageBox::warning(this, tr("播放错误"), message);
 }
 
+void MainWindow::handleProbeStarted(const QString &videoPath)
+{
+    if (videoPath != m_currentVideoPath) {
+        return;
+    }
+
+    setMediaInfoStatus(tr("正在读取媒体信息…"));
+}
+
+void MainWindow::handleProbeSucceeded(const MediaInfo &mediaInfo)
+{
+    if (mediaInfo.filePath != m_currentVideoPath) {
+        return;
+    }
+
+    updateMediaInfo(mediaInfo);
+    setMediaInfoStatus(tr("媒体信息读取完成"));
+    completeMediaUiVerification(mediaInfo);
+}
+
+void MainWindow::handleProbeFailed(const QString &videoPath, const QString &message)
+{
+    if (videoPath != m_currentVideoPath) {
+        return;
+    }
+
+    setMediaInfoStatus(tr("媒体信息读取失败：%1").arg(message));
+
+#ifndef NDEBUG
+    if (m_isMediaUiVerificationPending) {
+        m_isMediaUiVerificationPending = false;
+        QTextStream errorOutput(stderr);
+        errorOutput << "MEDIA_UI_RESULT=failure\n"
+                    << "ERROR=" << message << '\n';
+        errorOutput.flush();
+        QCoreApplication::exit(1);
+    }
+#endif
+}
+
+void MainWindow::handleProbeCanceled(const QString &videoPath)
+{
+    if (videoPath != m_currentVideoPath) {
+        return;
+    }
+
+    setMediaInfoStatus(tr("媒体信息读取已取消"));
+}
+
 QString MainWindow::formatTime(qint64 milliseconds)
 {
     const qint64 totalSeconds = qMax<qint64>(0, milliseconds) / 1000;
@@ -280,6 +352,57 @@ QString MainWindow::formatTime(qint64 milliseconds)
     return QStringLiteral("%1:%2")
         .arg(minutes, 2, 10, QLatin1Char('0'))
         .arg(seconds, 2, 10, QLatin1Char('0'));
+}
+
+QString MainWindow::formatFps(double fps)
+{
+    return fps > 0.0
+        ? tr("%1 FPS").arg(fps, 0, 'f', 2)
+        : tr("未知");
+}
+
+QString MainWindow::formatBitRate(qint64 bitRate)
+{
+    if (bitRate <= 0) {
+        return tr("未知");
+    }
+
+    if (bitRate >= 1000000) {
+        return tr("%1 Mbps").arg(static_cast<double>(bitRate) / 1000000.0,
+                                  0, 'f', 2);
+    }
+
+    if (bitRate >= 1000) {
+        return tr("%1 kbps").arg(static_cast<double>(bitRate) / 1000.0,
+                                  0, 'f', 2);
+    }
+
+    return tr("%1 bit/s").arg(bitRate);
+}
+
+QString MainWindow::formatFrameCount(qint64 frameCount, FrameCountSource source)
+{
+    if (frameCount <= 0 || source == FrameCountSource::Unknown) {
+        return tr("未知");
+    }
+
+    switch (source) {
+    case FrameCountSource::Reported:
+        return tr("%1（媒体报告）").arg(frameCount);
+    case FrameCountSource::Estimated:
+        return tr("约%1（估算）").arg(frameCount);
+    case FrameCountSource::Scanned:
+        return tr("%1（已扫描）").arg(frameCount);
+    case FrameCountSource::Unknown:
+        break;
+    }
+
+    return tr("未知");
+}
+
+QString MainWindow::valueOrUnknown(const QString &value)
+{
+    return value.isEmpty() ? tr("未知") : value;
 }
 
 void MainWindow::setupUi()
@@ -320,9 +443,9 @@ QFrame *MainWindow::createHeader(QWidget *parentWidget)
     auto *titleLabel = new QLabel(tr("视频播放与转码工具"), headerFrame);
     titleLabel->setObjectName(QStringLiteral("titleLabel"));
     auto *subtitleLabel = new QLabel(
-        tr("本地视频基础播放 · 黑金界面阶段"), headerFrame);
+        tr("本地视频播放 · 媒体信息探测"), headerFrame);
     subtitleLabel->setObjectName(QStringLiteral("subtitleLabel"));
-    auto *stageLabel = new QLabel(tr("阶段 1D"), headerFrame);
+    auto *stageLabel = new QLabel(tr("阶段 2C"), headerFrame);
     stageLabel->setObjectName(QStringLiteral("headerBadge"));
 
     titleLayout->addWidget(titleLabel);
@@ -386,25 +509,29 @@ QFrame *MainWindow::createInfoCard(QWidget *parentWidget)
     cardLayout->setContentsMargins(12, 12, 12, 12);
     cardLayout->setSpacing(10);
     cardLayout->addWidget(
-        createCardHeader(tr("视频信息"), QStringLiteral(":/icons/info.svg"), card));
+        createCardHeader(tr("视频信息"),
+                         QStringLiteral(":/icons/info.svg"),
+                         tr("已启用"),
+                         card));
 
-    const QStringList fieldNames{
-        tr("分辨率"), tr("时长"), tr("视频格式"), tr("FPS")
-    };
-    for (int row = 0; row < fieldNames.size(); ++row) {
-        auto *nameLabel = new QLabel(fieldNames.at(row), card);
-        nameLabel->setProperty("role", QStringLiteral("muted"));
-        auto *valueLabel = new QLabel(QStringLiteral("—"), card);
-        valueLabel->setProperty("role", QStringLiteral("value"));
-        infoLayout->addWidget(nameLabel, row, 0);
-        infoLayout->addWidget(valueLabel, row, 1);
-    }
+    m_containerFormatLabel = addInfoRow(infoLayout, 0, tr("文件格式"), card);
+    m_videoCodecLabel = addInfoRow(infoLayout, 1, tr("视频编码"), card);
+    m_audioCodecLabel = addInfoRow(infoLayout, 2, tr("音频编码"), card);
+    m_resolutionLabel = addInfoRow(infoLayout, 3, tr("分辨率"), card);
+    m_averageFpsLabel = addInfoRow(infoLayout, 4, tr("平均 FPS"), card);
+    m_referenceFpsLabel = addInfoRow(infoLayout, 5, tr("参考帧率"), card);
+    m_mediaDurationLabel = addInfoRow(infoLayout, 6, tr("时长"), card);
+    m_overallBitRateLabel = addInfoRow(infoLayout, 7, tr("总体码率"), card);
+    m_videoBitRateLabel = addInfoRow(infoLayout, 8, tr("视频码率"), card);
+    m_audioBitRateLabel = addInfoRow(infoLayout, 9, tr("音频码率"), card);
+    m_frameCountLabel = addInfoRow(infoLayout, 10, tr("总帧数"), card);
+    infoLayout->setColumnStretch(1, 1);
 
-    auto *noticeLabel = new QLabel(tr("详细媒体信息将在后续阶段提供。"), card);
-    noticeLabel->setProperty("role", QStringLiteral("muted"));
-    noticeLabel->setWordWrap(true);
+    m_mediaInfoStatusLabel = new QLabel(tr("尚未读取媒体信息"), card);
+    m_mediaInfoStatusLabel->setProperty("role", QStringLiteral("muted"));
+    m_mediaInfoStatusLabel->setWordWrap(true);
     cardLayout->addLayout(infoLayout);
-    cardLayout->addWidget(noticeLabel);
+    cardLayout->addWidget(m_mediaInfoStatusLabel);
     return card;
 }
 
@@ -417,7 +544,10 @@ QFrame *MainWindow::createTranscodeCard(QWidget *parentWidget)
     cardLayout->setContentsMargins(12, 12, 12, 12);
     cardLayout->setSpacing(10);
     cardLayout->addWidget(
-        createCardHeader(tr("转码设置"), QStringLiteral(":/icons/convert.svg"), card));
+        createCardHeader(tr("转码设置"),
+                         QStringLiteral(":/icons/convert.svg"),
+                         tr("后续阶段"),
+                         card));
 
     auto *formatCombo = new QComboBox(card);
     formatCombo->addItem(QStringLiteral("MP4 (H.264)"));
@@ -449,7 +579,10 @@ QFrame *MainWindow::createExportCard(QWidget *parentWidget)
     cardLayout->setContentsMargins(12, 12, 12, 12);
     cardLayout->setSpacing(10);
     cardLayout->addWidget(
-        createCardHeader(tr("帧导出"), QStringLiteral(":/icons/export.svg"), card));
+        createCardHeader(tr("帧导出"),
+                         QStringLiteral(":/icons/export.svg"),
+                         tr("后续阶段"),
+                         card));
 
     auto *singleFrameSpinBox = new QSpinBox(card);
     singleFrameSpinBox->setRange(1, 1);
@@ -473,6 +606,7 @@ QFrame *MainWindow::createExportCard(QWidget *parentWidget)
 
 QWidget *MainWindow::createCardHeader(const QString &title,
                                       const QString &iconPath,
+                                      const QString &badgeText,
                                       QWidget *parentWidget)
 {
     auto *headerWidget = new QWidget(parentWidget);
@@ -484,14 +618,33 @@ QWidget *MainWindow::createCardHeader(const QString &title,
     iconLabel->setPixmap(loadIcon(iconPath).pixmap(20, 20));
     auto *titleLabel = new QLabel(title, headerWidget);
     titleLabel->setProperty("role", QStringLiteral("sectionTitle"));
-    auto *futureLabel = new QLabel(tr("后续阶段"), headerWidget);
-    futureLabel->setProperty("role", QStringLiteral("futureBadge"));
+    auto *badgeLabel = new QLabel(badgeText, headerWidget);
+    badgeLabel->setProperty("role", QStringLiteral("futureBadge"));
 
     headerLayout->addWidget(iconLabel);
     headerLayout->addWidget(titleLabel);
     headerLayout->addStretch();
-    headerLayout->addWidget(futureLabel);
+    headerLayout->addWidget(badgeLabel);
     return headerWidget;
+}
+
+QLabel *MainWindow::addInfoRow(QGridLayout *layout,
+                               int row,
+                               const QString &fieldName,
+                               QWidget *parentWidget)
+{
+    auto *nameLabel = new QLabel(fieldName, parentWidget);
+    nameLabel->setProperty("role", QStringLiteral("muted"));
+
+    auto *valueLabel = new QLabel(QStringLiteral("—"), parentWidget);
+    valueLabel->setProperty("role", QStringLiteral("value"));
+    valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    valueLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    valueLabel->setWordWrap(true);
+
+    layout->addWidget(nameLabel, row, 0, Qt::AlignTop);
+    layout->addWidget(valueLabel, row, 1);
+    return valueLabel;
 }
 
 void MainWindow::setupVideoArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
@@ -667,6 +820,51 @@ void MainWindow::setupStartupVerification()
 #endif
 }
 
+void MainWindow::setupMediaUiVerification()
+{
+#ifndef NDEBUG
+    const QStringList arguments = QCoreApplication::arguments();
+    const int verifyIndex = arguments.indexOf(
+        QStringLiteral("--verify-media-ui"));
+    if (verifyIndex < 0) {
+        return;
+    }
+
+    if (verifyIndex + 1 >= arguments.size()) {
+        QTimer::singleShot(0, this, []() {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Missing video path for --verify-media-ui.\n";
+            errorOutput.flush();
+            QCoreApplication::exit(2);
+        });
+        return;
+    }
+
+    m_isMediaUiVerificationPending = true;
+    const QString videoPath = arguments.at(verifyIndex + 1);
+    QTimer::singleShot(0, this, [this, videoPath]() {
+        if (!loadVideoFile(videoPath)) {
+            m_isMediaUiVerificationPending = false;
+            QCoreApplication::exit(2);
+        }
+    });
+
+    QTimer::singleShot(20000, this, [this]() {
+        if (!m_isMediaUiVerificationPending) {
+            return;
+        }
+
+        m_isMediaUiVerificationPending = false;
+        m_mediaProbeService->cancel();
+        QTextStream errorOutput(stderr);
+        errorOutput << "MEDIA_UI_RESULT=failure\n"
+                    << "ERROR=Media UI verification timed out.\n";
+        errorOutput.flush();
+        QCoreApplication::exit(1);
+    });
+#endif
+}
+
 void MainWindow::connectUi()
 {
     connect(m_openButton, &QPushButton::clicked, this, &MainWindow::openVideo);
@@ -699,6 +897,18 @@ void MainWindow::connectPlayerController()
             this, &MainWindow::handleMediaError);
 }
 
+void MainWindow::connectMediaProbeService()
+{
+    connect(m_mediaProbeService, &MediaProbeService::probeStarted,
+            this, &MainWindow::handleProbeStarted);
+    connect(m_mediaProbeService, &MediaProbeService::probeSucceeded,
+            this, &MainWindow::handleProbeSucceeded);
+    connect(m_mediaProbeService, &MediaProbeService::probeFailed,
+            this, &MainWindow::handleProbeFailed);
+    connect(m_mediaProbeService, &MediaProbeService::probeCanceled,
+            this, &MainWindow::handleProbeCanceled);
+}
+
 void MainWindow::resetPlaybackInfo()
 {
     m_position = 0;
@@ -706,6 +916,110 @@ void MainWindow::resetPlaybackInfo()
     m_isSeeking = false;
     m_progressSlider->setValue(0);
     updateTimeLabel(0);
+}
+
+void MainWindow::resetMediaInfo()
+{
+    const QString placeholder = QStringLiteral("—");
+    m_containerFormatLabel->setText(placeholder);
+    m_videoCodecLabel->setText(placeholder);
+    m_audioCodecLabel->setText(placeholder);
+    m_resolutionLabel->setText(placeholder);
+    m_averageFpsLabel->setText(placeholder);
+    m_referenceFpsLabel->setText(placeholder);
+    m_mediaDurationLabel->setText(placeholder);
+    m_overallBitRateLabel->setText(placeholder);
+    m_videoBitRateLabel->setText(placeholder);
+    m_audioBitRateLabel->setText(placeholder);
+    m_frameCountLabel->setText(placeholder);
+    setMediaInfoStatus(tr("尚未读取媒体信息"));
+}
+
+void MainWindow::updateMediaInfo(const MediaInfo &mediaInfo)
+{
+    const bool hasAudio = !mediaInfo.audioCodec.isEmpty();
+    const QString resolution = mediaInfo.width > 0 && mediaInfo.height > 0
+        ? tr("%1×%2").arg(mediaInfo.width).arg(mediaInfo.height)
+        : tr("未知");
+    const QString duration = mediaInfo.durationMs > 0
+        ? formatTime(mediaInfo.durationMs)
+        : tr("未知");
+
+    m_containerFormatLabel->setText(valueOrUnknown(mediaInfo.containerFormat));
+    m_videoCodecLabel->setText(valueOrUnknown(mediaInfo.videoCodec));
+    m_audioCodecLabel->setText(
+        hasAudio ? mediaInfo.audioCodec : tr("无音频"));
+    m_resolutionLabel->setText(resolution);
+    m_averageFpsLabel->setText(formatFps(mediaInfo.averageFps));
+    m_referenceFpsLabel->setText(formatFps(mediaInfo.referenceFps));
+    m_mediaDurationLabel->setText(duration);
+    m_overallBitRateLabel->setText(formatBitRate(mediaInfo.overallBitRate));
+    m_videoBitRateLabel->setText(formatBitRate(mediaInfo.videoBitRate));
+    m_audioBitRateLabel->setText(
+        hasAudio ? formatBitRate(mediaInfo.audioBitRate) : tr("无音频"));
+    m_frameCountLabel->setText(
+        formatFrameCount(mediaInfo.frameCount, mediaInfo.frameCountSource));
+}
+
+void MainWindow::setMediaInfoStatus(const QString &statusText)
+{
+    m_mediaInfoStatusLabel->setText(statusText);
+}
+
+void MainWindow::completeMediaUiVerification(const MediaInfo &mediaInfo)
+{
+#ifndef NDEBUG
+    if (!m_isMediaUiVerificationPending) {
+        return;
+    }
+
+    const bool hasAudio = !mediaInfo.audioCodec.isEmpty();
+    const QString expectedAudioCodec = hasAudio
+        ? mediaInfo.audioCodec
+        : tr("无音频");
+    const QString expectedAudioBitRate = hasAudio
+        ? formatBitRate(mediaInfo.audioBitRate)
+        : tr("无音频");
+    const bool labelsValid =
+        m_containerFormatLabel->text() == valueOrUnknown(mediaInfo.containerFormat)
+        && m_videoCodecLabel->text() == valueOrUnknown(mediaInfo.videoCodec)
+        && m_audioCodecLabel->text() == expectedAudioCodec
+        && m_averageFpsLabel->text() == formatFps(mediaInfo.averageFps)
+        && m_referenceFpsLabel->text() == formatFps(mediaInfo.referenceFps)
+        && m_audioBitRateLabel->text() == expectedAudioBitRate
+        && m_frameCountLabel->text()
+            == formatFrameCount(mediaInfo.frameCount,
+                                mediaInfo.frameCountSource);
+    const bool playerPathMatches =
+        m_playerController->videoPath() == mediaInfo.filePath;
+    const bool verificationPassed = labelsValid
+        && playerPathMatches
+        && isVisible()
+        && winId() != 0
+        && verifyResources();
+
+    m_isMediaUiVerificationPending = false;
+    QTextStream output(stdout);
+    output << "MEDIA_UI_RESULT="
+           << (verificationPassed ? "success" : "failure") << '\n'
+           << "CONTAINER_FORMAT=" << m_containerFormatLabel->text() << '\n'
+           << "VIDEO_CODEC=" << m_videoCodecLabel->text() << '\n'
+           << "AUDIO_CODEC=" << m_audioCodecLabel->text() << '\n'
+           << "RESOLUTION=" << m_resolutionLabel->text() << '\n'
+           << "AVERAGE_FPS=" << m_averageFpsLabel->text() << '\n'
+           << "REFERENCE_FPS=" << m_referenceFpsLabel->text() << '\n'
+           << "DURATION=" << m_mediaDurationLabel->text() << '\n'
+           << "OVERALL_BIT_RATE=" << m_overallBitRateLabel->text() << '\n'
+           << "VIDEO_BIT_RATE=" << m_videoBitRateLabel->text() << '\n'
+           << "AUDIO_BIT_RATE=" << m_audioBitRateLabel->text() << '\n'
+           << "FRAME_COUNT=" << m_frameCountLabel->text() << '\n'
+           << "PLAYER_PATH_MATCH="
+           << (playerPathMatches ? "true" : "false") << '\n';
+    output.flush();
+    QCoreApplication::exit(verificationPassed ? 0 : 1);
+#else
+    Q_UNUSED(mediaInfo)
+#endif
 }
 
 void MainWindow::updatePlaybackControls()

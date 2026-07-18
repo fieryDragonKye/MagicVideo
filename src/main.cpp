@@ -19,6 +19,8 @@ QString frameCountSourceText(FrameCountSource source)
         return QStringLiteral("reported");
     case FrameCountSource::Estimated:
         return QStringLiteral("estimated");
+    case FrameCountSource::Scanned:
+        return QStringLiteral("scanned");
     case FrameCountSource::Unknown:
         return QStringLiteral("unknown");
     }
