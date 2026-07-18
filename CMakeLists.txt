@@ -20,6 +20,9 @@ qt_standard_project_setup()
 
 qt_add_executable(VideoMagic WIN32
     src/main.cpp
+    src/media/MediaInfo.h
+    src/media/MediaProbeService.cpp
+    src/media/MediaProbeService.h
     src/player/VideoPlayerController.cpp
     src/player/VideoPlayerController.h
     src/ui/MainWindow.cpp
@@ -37,4 +40,24 @@ target_link_libraries(VideoMagic PRIVATE
     Qt6::Multimedia
     Qt6::MultimediaWidgets
     Qt6::Widgets
+)
+
+set(VIDEOMAGIC_FFPROBE_SOURCE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg/bin/ffprobe.exe"
+)
+
+if(NOT EXISTS "${VIDEOMAGIC_FFPROBE_SOURCE}")
+    message(FATAL_ERROR
+        "Required ffprobe executable was not found: ${VIDEOMAGIC_FFPROBE_SOURCE}"
+    )
+endif()
+
+add_custom_command(TARGET VideoMagic POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:VideoMagic>/tools/ffmpeg/bin"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${VIDEOMAGIC_FFPROBE_SOURCE}"
+        "$<TARGET_FILE_DIR:VideoMagic>/tools/ffmpeg/bin/ffprobe.exe"
+    COMMENT "Copying ffprobe to the VideoMagic runtime directory"
+    VERBATIM
 )
