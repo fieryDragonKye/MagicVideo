@@ -1,12 +1,15 @@
 #pragma once
 
+#include <QIcon>
 #include <QMainWindow>
 #include <QMediaPlayer>
 #include <QString>
 
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QScrollArea;
 class QSlider;
 class QVideoWidget;
 class QVBoxLayout;
@@ -39,10 +42,23 @@ private:
     static QString formatTime(qint64 milliseconds);
 
     void setupUi();
+    QFrame *createHeader(QWidget *parentWidget);
+    QFrame *createVideoPanel(QWidget *parentWidget);
+    QScrollArea *createSidePanel(QWidget *parentWidget);
+    QFrame *createInfoCard(QWidget *parentWidget);
+    QFrame *createTranscodeCard(QWidget *parentWidget);
+    QFrame *createExportCard(QWidget *parentWidget);
+    QWidget *createCardHeader(const QString &title,
+                              const QString &iconPath,
+                              QWidget *parentWidget);
     void setupVideoArea(QWidget *parentWidget, QVBoxLayout *mainLayout);
     void setupControlArea(QWidget *parentWidget, QVBoxLayout *mainLayout);
     void setupPathArea(QWidget *parentWidget, QVBoxLayout *mainLayout);
+    void setupIcons();
     void setupStartupVerification();
+    bool loadStyleSheet();
+    QIcon loadIcon(const QString &resourcePath) const;
+    bool verifyResources() const;
     void connectUi();
     void connectPlayerController();
     void resetPlaybackInfo();
@@ -70,4 +86,5 @@ private:
     qint64 m_duration = 0;
     bool m_isSeeking = false;
     bool m_hasMedia = false;
+    bool m_isStyleLoaded = false;
 };

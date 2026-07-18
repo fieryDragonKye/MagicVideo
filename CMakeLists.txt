@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_AUTORCC ON)
 
 find_package(Qt6 6.11 REQUIRED COMPONENTS
     Core
@@ -23,6 +24,7 @@ qt_add_executable(VideoMagic WIN32
     src/player/VideoPlayerController.h
     src/ui/MainWindow.cpp
     src/ui/MainWindow.h
+    resources/resources.qrc
 )
 
 target_include_directories(VideoMagic PRIVATE
