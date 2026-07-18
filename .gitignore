@@ -54,3 +54,10 @@ tests/media/*.mkv
 tests/media/*.mov
 tests/media/*.avi
 tests/media/generated/
+
+# 逐帧索引实验输出
+tests/frame_index/*.json
+tests/frame_index/*.csv
+tests/frame_index/*.compact
+tests/frame_index/*.tmp
+tests/frame_index/output/
