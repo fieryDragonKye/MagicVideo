@@ -53,3 +53,4 @@ tests/media/*.mp4
 tests/media/*.mkv
 tests/media/*.mov
 tests/media/*.avi
+tests/media/generated/
