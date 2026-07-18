@@ -5,6 +5,7 @@
 #include <QString>
 
 class QAudioOutput;
+class QVideoWidget;
 
 class VideoPlayerController final : public QObject
 {
@@ -22,6 +23,7 @@ public:
     void setPosition(qint64 position);
     void setVolume(int volume);
     void setMuted(bool muted);
+    void setVideoOutput(QVideoWidget *videoWidget);
 
 signals:
     void positionChanged(qint64 position);

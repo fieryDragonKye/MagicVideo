@@ -2,6 +2,7 @@
 
 #include <QAudioOutput>
 #include <QUrl>
+#include <QVideoWidget>
 #include <QtGlobal>
 
 VideoPlayerController::VideoPlayerController(QObject *parent)
@@ -63,4 +64,9 @@ void VideoPlayerController::setVolume(int volume)
 void VideoPlayerController::setMuted(bool muted)
 {
     m_audioOutput->setMuted(muted);
+}
+
+void VideoPlayerController::setVideoOutput(QVideoWidget *videoWidget)
+{
+    m_player->setVideoOutput(videoWidget);
 }
