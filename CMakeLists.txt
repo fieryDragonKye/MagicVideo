@@ -20,6 +20,8 @@ qt_standard_project_setup()
 
 qt_add_executable(VideoMagic WIN32
     src/main.cpp
+    src/export/FrameExportService.cpp
+    src/export/FrameExportService.h
     src/frame/FrameIndex.h
     src/frame/FrameIndexService.cpp
     src/frame/FrameIndexService.h
@@ -48,10 +50,19 @@ target_link_libraries(VideoMagic PRIVATE
 set(VIDEOMAGIC_FFPROBE_SOURCE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg/bin/ffprobe.exe"
 )
+set(VIDEOMAGIC_FFMPEG_SOURCE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg/bin/ffmpeg.exe"
+)
 
 if(NOT EXISTS "${VIDEOMAGIC_FFPROBE_SOURCE}")
     message(FATAL_ERROR
         "Required ffprobe executable was not found: ${VIDEOMAGIC_FFPROBE_SOURCE}"
+    )
+endif()
+
+if(NOT EXISTS "${VIDEOMAGIC_FFMPEG_SOURCE}")
+    message(FATAL_ERROR
+        "Required ffmpeg executable was not found: ${VIDEOMAGIC_FFMPEG_SOURCE}"
     )
 endif()
 
@@ -61,6 +72,9 @@ add_custom_command(TARGET VideoMagic POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${VIDEOMAGIC_FFPROBE_SOURCE}"
         "$<TARGET_FILE_DIR:VideoMagic>/tools/ffmpeg/bin/ffprobe.exe"
-    COMMENT "Copying ffprobe to the VideoMagic runtime directory"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${VIDEOMAGIC_FFMPEG_SOURCE}"
+        "$<TARGET_FILE_DIR:VideoMagic>/tools/ffmpeg/bin/ffmpeg.exe"
+    COMMENT "Copying ffmpeg and ffprobe to the VideoMagic runtime directory"
     VERBATIM
 )

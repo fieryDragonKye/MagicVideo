@@ -61,3 +61,6 @@ tests/frame_index/*.csv
 tests/frame_index/*.compact
 tests/frame_index/*.tmp
 tests/frame_index/output/
+
+# 单帧导出验证输出
+tests/frame_export/output/

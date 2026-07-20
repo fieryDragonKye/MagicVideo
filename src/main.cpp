@@ -1,8 +1,10 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFileInfo>
 #include <QTextStream>
 #include <QTimer>
+#include <QUuid>
 
 #include <cstdio>
 #include <functional>
@@ -12,6 +14,7 @@
 #include "ui/MainWindow.h"
 
 #ifndef NDEBUG
+#include "export/FrameExportService.h"
 #include "frame/FrameIndexService.h"
 #include "player/VideoPlayerController.h"
 
@@ -21,6 +24,12 @@ QString runtimeFfprobePath()
 {
     return QDir(QCoreApplication::applicationDirPath())
         .filePath(QStringLiteral("tools/ffmpeg/bin/ffprobe.exe"));
+}
+
+QString runtimeFfmpegPath()
+{
+    return QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("tools/ffmpeg/bin/ffmpeg.exe"));
 }
 
 QString frameCountSourceText(FrameCountSource source)
@@ -539,6 +548,164 @@ int runFrameSeekVerification(QApplication &application,
     });
     return application.exec();
 }
+
+bool validateFrameExportFailures(const FrameIndex &frameIndex,
+                                 const QString &outputPath)
+{
+    FrameExportService validationService(runtimeFfmpegPath());
+    int failureCount = 0;
+    bool didUnexpectedlyStart = false;
+    QObject::connect(&validationService,
+                     &FrameExportService::exportStarted,
+                     &validationService,
+                     [&](const QString &, qint64, const QString &) {
+        didUnexpectedlyStart = true;
+    });
+    QObject::connect(&validationService,
+                     &FrameExportService::exportFailed,
+                     &validationService,
+                     [&](const QString &, qint64, const QString &message) {
+        if (!message.isEmpty()) {
+            ++failureCount;
+        }
+    });
+
+    const QFileInfo outputFile(outputPath);
+    const QDir outputDirectory(outputFile.absolutePath());
+    const QString validationBase = outputDirectory.filePath(
+        QStringLiteral("frame-export-validation"));
+
+    FrameIndex incompleteIndex = frameIndex;
+    incompleteIndex.isComplete = false;
+    validationService.exportFrame(incompleteIndex,
+                                  1,
+                                  validationBase + QStringLiteral(".png"));
+
+    FrameIndex missingInputIndex = frameIndex;
+    missingInputIndex.filePath = outputDirectory.filePath(
+        QStringLiteral("missing-%1.mp4")
+            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    validationService.exportFrame(missingInputIndex,
+                                  1,
+                                  validationBase + QStringLiteral(".png"));
+
+    validationService.exportFrame(frameIndex,
+                                  1,
+                                  validationBase + QStringLiteral(".bmp"));
+    validationService.exportFrame(frameIndex,
+                                  1,
+                                  validationBase);
+    validationService.exportFrame(frameIndex,
+                                  0,
+                                  validationBase + QStringLiteral(".png"));
+    validationService.exportFrame(frameIndex,
+                                  -1,
+                                  validationBase + QStringLiteral(".png"));
+    validationService.exportFrame(
+        frameIndex,
+        static_cast<qint64>(frameIndex.frameTimesUs.size()) + 1,
+        validationBase + QStringLiteral(".png"));
+
+    return failureCount == 7
+        && !didUnexpectedlyStart
+        && !validationService.isRunning();
+}
+
+int runFrameExportVerification(QApplication &application,
+                               const QString &videoPath,
+                               qint64 uiFrameNumber,
+                               const QString &outputPath)
+{
+    FrameIndexService indexService(runtimeFfprobePath());
+    FrameExportService exportService(runtimeFfmpegPath());
+    qint64 internalFrameIndex = -1;
+    bool validationChecksPassed = false;
+
+    QObject::connect(&indexService, &FrameIndexService::indexSucceeded,
+                     &application,
+                     [&](const FrameIndex &frameIndex) {
+        validationChecksPassed = validateFrameExportFailures(frameIndex,
+                                                              outputPath);
+        if (!validationChecksPassed) {
+            QTextStream errorOutput(stderr);
+            errorOutput << "FRAME_EXPORT_RESULT=failure\n"
+                        << "ERROR=Frame export validation checks failed.\n";
+            errorOutput.flush();
+            application.exit(3);
+            return;
+        }
+
+        internalFrameIndex = isValidUiFrameNumber(uiFrameNumber, frameIndex)
+            ? toInternalFrameIndex(uiFrameNumber)
+            : -1;
+        exportService.exportFrame(frameIndex, uiFrameNumber, outputPath);
+    });
+    QObject::connect(&indexService, &FrameIndexService::indexFailed,
+                     &application,
+                     [&](const QString &, const QString &message) {
+        QTextStream errorOutput(stderr);
+        errorOutput << "FRAME_EXPORT_RESULT=failure\n"
+                    << "ERROR=Frame index failed: " << message << '\n';
+        errorOutput.flush();
+        application.exit(1);
+    });
+    QObject::connect(&indexService, &FrameIndexService::indexCanceled,
+                     &application, [&](const QString &) {
+        application.exit(2);
+    });
+    QObject::connect(&exportService, &FrameExportService::exportProgress,
+                     &application,
+                     [](qint64 frameNumber, qint64 outputFrameCount) {
+        QTextStream output(stdout);
+        output << "FRAME_EXPORT_PROGRESS ui=" << frameNumber
+               << " output_frames=" << outputFrameCount << '\n';
+        output.flush();
+    });
+    QObject::connect(&exportService, &FrameExportService::exportSucceeded,
+                     &application,
+                     [&](const QString &inputPath,
+                         qint64 frameNumber,
+                         const QString &finalOutputPath) {
+        const QFileInfo outputFile(finalOutputPath);
+        QTextStream output(stdout);
+        output << "FRAME_EXPORT_RESULT=success\n"
+               << "UI_FRAME_NUMBER=" << frameNumber << '\n'
+               << "INTERNAL_FRAME_INDEX=" << internalFrameIndex << '\n'
+               << "INPUT_PATH=" << inputPath << '\n'
+               << "OUTPUT_PATH=" << finalOutputPath << '\n'
+               << "OUTPUT_SIZE=" << outputFile.size() << '\n'
+               << "FFMPEG_EXIT_CODE=0\n"
+               << "FFMPEG_EXIT_STATUS=normal\n"
+               << "VALIDATION_FAILURE_CHECKS="
+               << (validationChecksPassed ? "success" : "failure") << '\n';
+        output.flush();
+        application.exit(outputFile.size() > 0 ? 0 : 3);
+    });
+    QObject::connect(&exportService, &FrameExportService::exportFailed,
+                     &application,
+                     [&](const QString &inputPath,
+                         qint64 frameNumber,
+                         const QString &message) {
+        QTextStream errorOutput(stderr);
+        errorOutput << "FRAME_EXPORT_RESULT=failure\n"
+                    << "UI_FRAME_NUMBER=" << frameNumber << '\n'
+                    << "INTERNAL_FRAME_INDEX=" << internalFrameIndex << '\n'
+                    << "INPUT_PATH=" << inputPath << '\n'
+                    << "ERROR=" << message << '\n';
+        errorOutput.flush();
+        application.exit(1);
+    });
+    QObject::connect(&exportService, &FrameExportService::exportCanceled,
+                     &application,
+                     [&](const QString &, qint64) {
+        application.exit(2);
+    });
+
+    QTimer::singleShot(0, &indexService, [&]() {
+        indexService.buildIndex(videoPath);
+    });
+    return application.exec();
+}
 }
 #endif
 
@@ -585,6 +752,34 @@ int main(int argc, char *argv[])
         }
         return runFrameSeekVerification(application,
                                         arguments.at(verifyFrameSeek + 1));
+    }
+
+    const int verifyFrameExport = arguments.indexOf(
+        QStringLiteral("--verify-frame-export"));
+    if (verifyFrameExport >= 0) {
+        if (verifyFrameExport + 3 >= arguments.size()) {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-frame-export "
+                           "<video path> <UI frame number> <output path>\n";
+            errorOutput.flush();
+            return 2;
+        }
+
+        bool isFrameNumberValid = false;
+        const qint64 uiFrameNumber = arguments.at(verifyFrameExport + 2)
+                                         .toLongLong(&isFrameNumberValid);
+        if (!isFrameNumberValid) {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Invalid UI frame number.\n";
+            errorOutput.flush();
+            return 2;
+        }
+
+        return runFrameExportVerification(
+            application,
+            arguments.at(verifyFrameExport + 1),
+            uiFrameNumber,
+            arguments.at(verifyFrameExport + 3));
     }
 #endif
 
