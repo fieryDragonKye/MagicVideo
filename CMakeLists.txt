@@ -20,6 +20,9 @@ qt_standard_project_setup()
 
 qt_add_executable(VideoMagic WIN32
     src/main.cpp
+    src/frame/FrameIndex.h
+    src/frame/FrameIndexService.cpp
+    src/frame/FrameIndexService.h
     src/media/MediaInfo.h
     src/media/MediaProbeService.cpp
     src/media/MediaProbeService.h

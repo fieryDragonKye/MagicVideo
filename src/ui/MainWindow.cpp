@@ -1,5 +1,6 @@
 #include "ui/MainWindow.h"
 
+#include "frame/FrameIndexService.h"
 #include "media/MediaProbeService.h"
 #include "player/VideoPlayerController.h"
 
@@ -14,6 +15,7 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QIntValidator>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -33,6 +35,7 @@
 #include <QtGlobal>
 
 #include <cstdio>
+#include <limits>
 
 namespace
 {
@@ -50,6 +53,7 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
     , m_playerController(new VideoPlayerController(this))
     , m_mediaProbeService(new MediaProbeService(runtimeFfprobePath(), this))
+    , m_frameIndexService(new FrameIndexService(runtimeFfprobePath(), this))
 {
     setupUi();
     m_isStyleLoaded = loadStyleSheet();
@@ -57,13 +61,20 @@ MainWindow::MainWindow(QWidget *parent)
     connectUi();
     connectPlayerController();
     connectMediaProbeService();
+    connectFrameIndexService();
 
     m_playerController->setVideoOutput(m_videoWidget);
     m_playerController->setVolume(m_volumeSlider->value());
     resetMediaInfo();
+    resetFrameIndex();
     updatePlaybackControls();
     setupStartupVerification();
     setupMediaUiVerification();
+}
+
+MainWindow::~MainWindow()
+{
+    m_frameIndexService->cancel();
 }
 
 void MainWindow::openVideo()
@@ -91,17 +102,23 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
     }
 
     const QString absolutePath = videoFile.absoluteFilePath();
+    m_frameIndexService->cancel();
     m_currentVideoPath = absolutePath;
     m_hasMedia = false;
     m_playbackState = QMediaPlayer::StoppedState;
     m_mediaStatus = QMediaPlayer::LoadingMedia;
     resetPlaybackInfo();
     resetMediaInfo();
+    resetFrameIndex();
+    m_isBuildingFrameIndex = true;
+    setFrameIndexStatus(tr("正在建立帧索引"));
+    updateFrameDisplays();
     m_pathEdit->setText(QDir::toNativeSeparators(absolutePath));
     setStatusText(tr("正在加载视频…"));
     updatePlaybackControls();
     m_playerController->loadVideo(absolutePath);
     m_mediaProbeService->probe(absolutePath);
+    m_frameIndexService->buildIndex(absolutePath);
     return true;
 }
 
@@ -132,6 +149,41 @@ void MainWindow::stopVideo()
     m_playerController->stop();
 }
 
+void MainWindow::seekToEnteredFrame()
+{
+    bool isFrameNumberValid = false;
+    const qint64 uiFrameNumber = m_frameNumberEdit->text().toLongLong(
+        &isFrameNumberValid);
+    if (!isFrameNumberValid) {
+        return;
+    }
+
+    seekToUiFrame(uiFrameNumber);
+}
+
+void MainWindow::seekToPreviousFrame()
+{
+    const qint64 internalFrameIndex = currentInternalFrameIndex();
+    if (internalFrameIndex <= 0) {
+        return;
+    }
+
+    seekToUiFrame(toUiFrameNumber(internalFrameIndex - 1));
+}
+
+void MainWindow::seekToNextFrame()
+{
+    const qint64 internalFrameIndex = currentInternalFrameIndex();
+    const qint64 lastInternalFrameIndex =
+        static_cast<qint64>(m_frameIndex.frameTimesUs.size()) - 1;
+    if (internalFrameIndex < 0
+        || internalFrameIndex >= lastInternalFrameIndex) {
+        return;
+    }
+
+    seekToUiFrame(toUiFrameNumber(internalFrameIndex + 1));
+}
+
 void MainWindow::handleMuteToggled(bool muted)
 {
     m_playerController->setMuted(muted);
@@ -159,7 +211,9 @@ void MainWindow::handleProgressMoved(int value)
         return;
     }
 
-    updateTimeLabel(positionFromSlider(value));
+    const qint64 previewPosition = positionFromSlider(value);
+    updateTimeLabel(previewPosition);
+    updateCurrentFrame(previewPosition);
 }
 
 void MainWindow::handleProgressReleased()
@@ -175,6 +229,7 @@ void MainWindow::handleProgressReleased()
 
     m_position = positionFromSlider(m_progressSlider->value());
     updateTimeLabel(m_position);
+    updateCurrentFrame(m_position);
     m_playerController->setPosition(m_position);
 }
 
@@ -187,6 +242,7 @@ void MainWindow::handlePositionChanged(qint64 position)
 
     m_progressSlider->setValue(sliderFromPosition(m_position));
     updateTimeLabel(m_position);
+    updateCurrentFrame(m_position);
 }
 
 void MainWindow::handleDurationChanged(qint64 duration)
@@ -201,6 +257,7 @@ void MainWindow::handleDurationChanged(qint64 duration)
     }
 
     updatePlaybackControls();
+    completeMediaUiVerification();
 }
 
 void MainWindow::handlePlaybackStateChanged(QMediaPlayer::PlaybackState state)
@@ -262,6 +319,7 @@ void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
     case QMediaPlayer::EndOfMedia:
         m_hasMedia = true;
         setStatusText(tr("播放结束"));
+        updateCurrentFrame(std::numeric_limits<qint64>::max() / 1000);
         break;
     case QMediaPlayer::InvalidMedia:
         m_hasMedia = false;
@@ -271,6 +329,7 @@ void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
     }
 
     updatePlaybackControls();
+    completeMediaUiVerification();
 }
 
 void MainWindow::handleMediaError(QMediaPlayer::Error error, const QString &errorMessage)
@@ -301,9 +360,11 @@ void MainWindow::handleProbeSucceeded(const MediaInfo &mediaInfo)
         return;
     }
 
-    updateMediaInfo(mediaInfo);
+    m_mediaInfo = mediaInfo;
+    m_hasMediaInfo = true;
+    updateMediaInfo(m_mediaInfo);
     setMediaInfoStatus(tr("媒体信息读取完成"));
-    completeMediaUiVerification(mediaInfo);
+    completeMediaUiVerification();
 }
 
 void MainWindow::handleProbeFailed(const QString &videoPath, const QString &message)
@@ -312,11 +373,14 @@ void MainWindow::handleProbeFailed(const QString &videoPath, const QString &mess
         return;
     }
 
+    m_hasMediaInfo = false;
     setMediaInfoStatus(tr("媒体信息读取失败：%1").arg(message));
+    updateFrameDisplays();
 
 #ifndef NDEBUG
     if (m_isMediaUiVerificationPending) {
         m_isMediaUiVerificationPending = false;
+        m_frameIndexService->cancel();
         QTextStream errorOutput(stderr);
         errorOutput << "MEDIA_UI_RESULT=failure\n"
                     << "ERROR=" << message << '\n';
@@ -333,6 +397,94 @@ void MainWindow::handleProbeCanceled(const QString &videoPath)
     }
 
     setMediaInfoStatus(tr("媒体信息读取已取消"));
+}
+
+void MainWindow::handleIndexStarted(const QString &videoPath)
+{
+    if (videoPath != m_currentVideoPath) {
+        return;
+    }
+
+    m_isBuildingFrameIndex = true;
+    m_lastIndexProgress = 0;
+    setFrameIndexStatus(tr("正在建立帧索引"));
+    updateFrameDisplays();
+}
+
+void MainWindow::handleIndexProgress(const QString &videoPath,
+                                     qint64 parsedFrameCount)
+{
+    if (videoPath != m_currentVideoPath || !m_isBuildingFrameIndex) {
+        return;
+    }
+
+    m_lastIndexProgress = qMax<qint64>(0, parsedFrameCount);
+    setFrameIndexStatus(
+        tr("正在建立帧索引 · 已解析 %1 帧").arg(m_lastIndexProgress));
+    updateFrameDisplays();
+}
+
+void MainWindow::handleIndexSucceeded(const FrameIndex &frameIndex)
+{
+    if (frameIndex.filePath != m_currentVideoPath) {
+        return;
+    }
+
+    m_isBuildingFrameIndex = false;
+    if (!frameIndex.isComplete || frameIndex.frameTimesUs.isEmpty()) {
+        handleIndexFailed(frameIndex.filePath, tr("索引不完整。"));
+        return;
+    }
+
+    m_frameIndex = frameIndex;
+    m_lastIndexProgress = frameIndex.frameTimesUs.size();
+    m_frameNumberValidator->setRange(
+        1, static_cast<int>(qMin<qint64>(
+               m_lastIndexProgress,
+               std::numeric_limits<int>::max())));
+    m_frameNumberEdit->setPlaceholderText(
+        tr("1～%1").arg(m_lastIndexProgress));
+    setFrameIndexStatus(
+        tr("帧索引建立完成 · 已扫描 %1 帧").arg(m_lastIndexProgress));
+    updateFrameDisplays();
+    completeMediaUiVerification();
+}
+
+void MainWindow::handleIndexFailed(const QString &videoPath,
+                                   const QString &message)
+{
+    if (videoPath != m_currentVideoPath) {
+        return;
+    }
+
+    m_isBuildingFrameIndex = false;
+    m_frameIndex = FrameIndex{};
+    setFrameIndexStatus(tr("帧索引建立失败：%1").arg(message));
+    updateFrameDisplays();
+
+#ifndef NDEBUG
+    if (m_isMediaUiVerificationPending) {
+        m_isMediaUiVerificationPending = false;
+        m_mediaProbeService->cancel();
+        QTextStream errorOutput(stderr);
+        errorOutput << "MEDIA_UI_RESULT=failure\n"
+                    << "ERROR=" << message << '\n';
+        errorOutput.flush();
+        QCoreApplication::exit(1);
+    }
+#endif
+}
+
+void MainWindow::handleIndexCanceled(const QString &videoPath)
+{
+    if (videoPath != m_currentVideoPath) {
+        return;
+    }
+
+    m_isBuildingFrameIndex = false;
+    m_frameIndex = FrameIndex{};
+    setFrameIndexStatus(tr("帧索引建立已取消"));
+    updateFrameDisplays();
 }
 
 QString MainWindow::formatTime(qint64 milliseconds)
@@ -443,9 +595,9 @@ QFrame *MainWindow::createHeader(QWidget *parentWidget)
     auto *titleLabel = new QLabel(tr("视频播放与转码工具"), headerFrame);
     titleLabel->setObjectName(QStringLiteral("titleLabel"));
     auto *subtitleLabel = new QLabel(
-        tr("本地视频播放 · 媒体信息探测"), headerFrame);
+        tr("本地视频播放 · 逐帧时间索引与定位"), headerFrame);
     subtitleLabel->setObjectName(QStringLiteral("subtitleLabel"));
-    auto *stageLabel = new QLabel(tr("阶段 2C"), headerFrame);
+    auto *stageLabel = new QLabel(tr("阶段 3D"), headerFrame);
     stageLabel->setObjectName(QStringLiteral("headerBadge"));
 
     titleLayout->addWidget(titleLabel);
@@ -472,6 +624,7 @@ QFrame *MainWindow::createVideoPanel(QWidget *parentWidget)
 
     setupVideoArea(videoPanel, panelLayout);
     setupControlArea(videoPanel, panelLayout);
+    setupFrameControlArea(videoPanel, panelLayout);
     setupPathArea(videoPanel, panelLayout);
 
     return videoPanel;
@@ -666,9 +819,19 @@ void MainWindow::setupVideoArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
 
     m_timeLabel = new QLabel(QStringLiteral("00:00 / 00:00"), parentWidget);
     m_timeLabel->setObjectName(QStringLiteral("timeLabel"));
+    auto *frameTitleLabel = new QLabel(tr("当前帧 / 总帧数"), parentWidget);
+    frameTitleLabel->setProperty("role", QStringLiteral("muted"));
+    m_framePositionLabel = new QLabel(QStringLiteral("— / —"), parentWidget);
+    m_framePositionLabel->setObjectName(QStringLiteral("framePositionLabel"));
+
+    auto *playbackInfoLayout = new QHBoxLayout;
+    playbackInfoLayout->addWidget(frameTitleLabel);
+    playbackInfoLayout->addWidget(m_framePositionLabel);
+    playbackInfoLayout->addStretch();
+    playbackInfoLayout->addWidget(m_timeLabel);
 
     mainLayout->addWidget(videoFrame, 1);
-    mainLayout->addWidget(m_timeLabel, 0, Qt::AlignRight);
+    mainLayout->addLayout(playbackInfoLayout);
     mainLayout->addWidget(m_progressSlider);
 }
 
@@ -706,6 +869,38 @@ void MainWindow::setupControlArea(QWidget *parentWidget, QVBoxLayout *mainLayout
     mainLayout->addLayout(controlLayout);
 }
 
+void MainWindow::setupFrameControlArea(QWidget *parentWidget,
+                                       QVBoxLayout *mainLayout)
+{
+    auto *frameControlLayout = new QHBoxLayout;
+
+    m_previousFrameButton = new QPushButton(tr("上一帧"), parentWidget);
+    m_previousFrameButton->setObjectName(QStringLiteral("previousFrameButton"));
+    m_nextFrameButton = new QPushButton(tr("下一帧"), parentWidget);
+    m_nextFrameButton->setObjectName(QStringLiteral("nextFrameButton"));
+    auto *frameNumberLabel = new QLabel(tr("帧号"), parentWidget);
+    m_frameNumberEdit = new QLineEdit(parentWidget);
+    m_frameNumberEdit->setObjectName(QStringLiteral("frameNumberEdit"));
+    m_frameNumberEdit->setPlaceholderText(QStringLiteral("—"));
+    m_frameNumberEdit->setAlignment(Qt::AlignCenter);
+    m_frameNumberEdit->setMinimumWidth(100);
+    m_frameNumberValidator = new QIntValidator(1, 1, m_frameNumberEdit);
+    m_frameNumberEdit->setValidator(m_frameNumberValidator);
+    m_seekFrameButton = new QPushButton(tr("跳转"), parentWidget);
+    m_seekFrameButton->setObjectName(QStringLiteral("seekFrameButton"));
+    m_seekFrameButton->setProperty("primary", true);
+
+    frameControlLayout->addWidget(m_previousFrameButton);
+    frameControlLayout->addWidget(m_nextFrameButton);
+    frameControlLayout->addSpacing(16);
+    frameControlLayout->addWidget(frameNumberLabel);
+    frameControlLayout->addWidget(m_frameNumberEdit);
+    frameControlLayout->addWidget(m_seekFrameButton);
+    frameControlLayout->addStretch();
+
+    mainLayout->addLayout(frameControlLayout);
+}
+
 void MainWindow::setupPathArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
 {
     auto *pathLayout = new QHBoxLayout;
@@ -725,9 +920,13 @@ void MainWindow::setupPathArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
 
     m_statusLabel = new QLabel(tr("未加载视频"), parentWidget);
     m_statusLabel->setObjectName(QStringLiteral("statusLabel"));
+    m_frameIndexStatusLabel = new QLabel(tr("尚未建立帧索引"), parentWidget);
+    m_frameIndexStatusLabel->setProperty("role", QStringLiteral("muted"));
+    m_frameIndexStatusLabel->setWordWrap(true);
 
     mainLayout->addLayout(pathLayout);
     mainLayout->addWidget(m_statusLabel);
+    mainLayout->addWidget(m_frameIndexStatusLabel);
 }
 
 void MainWindow::setupIcons()
@@ -856,9 +1055,10 @@ void MainWindow::setupMediaUiVerification()
 
         m_isMediaUiVerificationPending = false;
         m_mediaProbeService->cancel();
+        m_frameIndexService->cancel();
         QTextStream errorOutput(stderr);
         errorOutput << "MEDIA_UI_RESULT=failure\n"
-                    << "ERROR=Media UI verification timed out.\n";
+                    << "ERROR=Media and frame-index UI verification timed out.\n";
         errorOutput.flush();
         QCoreApplication::exit(1);
     });
@@ -871,6 +1071,12 @@ void MainWindow::connectUi()
     connect(m_playButton, &QPushButton::clicked, this, &MainWindow::playVideo);
     connect(m_pauseButton, &QPushButton::clicked, this, &MainWindow::pauseVideo);
     connect(m_stopButton, &QPushButton::clicked, this, &MainWindow::stopVideo);
+    connect(m_previousFrameButton, &QPushButton::clicked,
+            this, &MainWindow::seekToPreviousFrame);
+    connect(m_nextFrameButton, &QPushButton::clicked,
+            this, &MainWindow::seekToNextFrame);
+    connect(m_seekFrameButton, &QPushButton::clicked,
+            this, &MainWindow::seekToEnteredFrame);
     connect(m_muteButton, &QPushButton::toggled,
             this, &MainWindow::handleMuteToggled);
     connect(m_volumeSlider, &QSlider::valueChanged,
@@ -909,6 +1115,20 @@ void MainWindow::connectMediaProbeService()
             this, &MainWindow::handleProbeCanceled);
 }
 
+void MainWindow::connectFrameIndexService()
+{
+    connect(m_frameIndexService, &FrameIndexService::indexStarted,
+            this, &MainWindow::handleIndexStarted);
+    connect(m_frameIndexService, &FrameIndexService::indexProgress,
+            this, &MainWindow::handleIndexProgress);
+    connect(m_frameIndexService, &FrameIndexService::indexSucceeded,
+            this, &MainWindow::handleIndexSucceeded);
+    connect(m_frameIndexService, &FrameIndexService::indexFailed,
+            this, &MainWindow::handleIndexFailed);
+    connect(m_frameIndexService, &FrameIndexService::indexCanceled,
+            this, &MainWindow::handleIndexCanceled);
+}
+
 void MainWindow::resetPlaybackInfo()
 {
     m_position = 0;
@@ -916,10 +1136,13 @@ void MainWindow::resetPlaybackInfo()
     m_isSeeking = false;
     m_progressSlider->setValue(0);
     updateTimeLabel(0);
+    updateCurrentFrame(0);
 }
 
 void MainWindow::resetMediaInfo()
 {
+    m_mediaInfo = MediaInfo{};
+    m_hasMediaInfo = false;
     const QString placeholder = QStringLiteral("—");
     m_containerFormatLabel->setText(placeholder);
     m_videoCodecLabel->setText(placeholder);
@@ -931,8 +1154,20 @@ void MainWindow::resetMediaInfo()
     m_overallBitRateLabel->setText(placeholder);
     m_videoBitRateLabel->setText(placeholder);
     m_audioBitRateLabel->setText(placeholder);
-    m_frameCountLabel->setText(placeholder);
     setMediaInfoStatus(tr("尚未读取媒体信息"));
+    updateFrameDisplays();
+}
+
+void MainWindow::resetFrameIndex()
+{
+    m_frameIndex = FrameIndex{};
+    m_lastIndexProgress = 0;
+    m_isBuildingFrameIndex = false;
+    m_frameNumberValidator->setRange(1, 1);
+    m_frameNumberEdit->clear();
+    m_frameNumberEdit->setPlaceholderText(QStringLiteral("—"));
+    setFrameIndexStatus(tr("尚未建立帧索引"));
+    updateFrameDisplays();
 }
 
 void MainWindow::updateMediaInfo(const MediaInfo &mediaInfo)
@@ -957,8 +1192,7 @@ void MainWindow::updateMediaInfo(const MediaInfo &mediaInfo)
     m_videoBitRateLabel->setText(formatBitRate(mediaInfo.videoBitRate));
     m_audioBitRateLabel->setText(
         hasAudio ? formatBitRate(mediaInfo.audioBitRate) : tr("无音频"));
-    m_frameCountLabel->setText(
-        formatFrameCount(mediaInfo.frameCount, mediaInfo.frameCountSource));
+    updateFrameDisplays();
 }
 
 void MainWindow::setMediaInfoStatus(const QString &statusText)
@@ -966,34 +1200,187 @@ void MainWindow::setMediaInfoStatus(const QString &statusText)
     m_mediaInfoStatusLabel->setText(statusText);
 }
 
-void MainWindow::completeMediaUiVerification(const MediaInfo &mediaInfo)
+void MainWindow::setFrameIndexStatus(const QString &statusText)
 {
-#ifndef NDEBUG
-    if (!m_isMediaUiVerificationPending) {
+    m_frameIndexStatusLabel->setText(statusText);
+}
+
+bool MainWindow::hasUsableFrameIndex() const
+{
+    return m_frameIndex.isComplete
+        && m_frameIndex.filePath == m_currentVideoPath
+        && !m_frameIndex.frameTimesUs.isEmpty();
+}
+
+QString MainWindow::totalFrameText() const
+{
+    if (hasUsableFrameIndex()) {
+        return formatFrameCount(m_frameIndex.frameTimesUs.size(),
+                                FrameCountSource::Scanned);
+    }
+
+    if (m_hasMediaInfo) {
+        return formatFrameCount(m_mediaInfo.frameCount,
+                                m_mediaInfo.frameCountSource);
+    }
+
+    if (m_isBuildingFrameIndex) {
+        return tr("扫描中");
+    }
+
+    return m_currentVideoPath.isEmpty() ? QStringLiteral("—") : tr("未知");
+}
+
+qint64 MainWindow::currentInternalFrameIndex() const
+{
+    if (!hasUsableFrameIndex()) {
+        return -1;
+    }
+
+    const qint64 safePosition = qBound<qint64>(
+        0,
+        m_position,
+        std::numeric_limits<qint64>::max() / 1000);
+    return findInternalFrameAtTime(m_frameIndex, safePosition * 1000);
+}
+
+void MainWindow::seekToUiFrame(qint64 uiFrameNumber)
+{
+    if (!m_hasMedia
+        || !hasUsableFrameIndex()
+        || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)) {
         return;
     }
 
-    const bool hasAudio = !mediaInfo.audioCodec.isEmpty();
+    const qint64 frameTimeUs = frameTimeUsAtUiFrame(m_frameIndex,
+                                                    uiFrameNumber);
+    const qint64 frameTimeMs = frameTimeMsAtUiFrame(m_frameIndex,
+                                                    uiFrameNumber);
+    if (frameTimeUs < 0 || frameTimeMs < 0) {
+        return;
+    }
+
+    if (m_playbackState == QMediaPlayer::PlayingState) {
+        m_playerController->pause();
+    }
+
+    m_frameNumberEdit->setText(QString::number(uiFrameNumber));
+    setStatusText(
+        tr("定位目标：第%1帧 · %2 us → %3 ms（向上取整）")
+            .arg(uiFrameNumber)
+            .arg(frameTimeUs)
+            .arg(frameTimeMs));
+    m_playerController->setPosition(frameTimeMs);
+}
+
+void MainWindow::updateFrameDisplays()
+{
+    m_frameCountLabel->setText(totalFrameText());
+    updateCurrentFrame(m_position);
+}
+
+void MainWindow::updateCurrentFrame(qint64 position)
+{
+    QString currentFrameText = QStringLiteral("—");
+    if (hasUsableFrameIndex()) {
+        const qint64 safePosition = qBound<qint64>(
+            0,
+            position,
+            std::numeric_limits<qint64>::max() / 1000);
+        const qint64 internalFrameIndex = findInternalFrameAtTime(
+            m_frameIndex, safePosition * 1000);
+        const qint64 uiFrameNumber = toUiFrameNumber(internalFrameIndex);
+        if (uiFrameNumber > 0) {
+            currentFrameText = QString::number(uiFrameNumber);
+        }
+    }
+
+    m_framePositionLabel->setText(
+        tr("%1 / %2").arg(currentFrameText, totalFrameText()));
+    updateFrameControls();
+}
+
+void MainWindow::updateFrameControls()
+{
+    const bool canSeekByFrame = m_hasMedia && hasUsableFrameIndex();
+    const qint64 internalFrameIndex = canSeekByFrame
+        ? currentInternalFrameIndex()
+        : -1;
+    const qint64 lastInternalFrameIndex = canSeekByFrame
+        ? static_cast<qint64>(m_frameIndex.frameTimesUs.size()) - 1
+        : -1;
+
+    m_frameNumberEdit->setEnabled(canSeekByFrame);
+    m_seekFrameButton->setEnabled(canSeekByFrame);
+    m_previousFrameButton->setEnabled(
+        canSeekByFrame && internalFrameIndex > 0);
+    m_nextFrameButton->setEnabled(
+        canSeekByFrame
+        && internalFrameIndex >= 0
+        && internalFrameIndex < lastInternalFrameIndex);
+
+    if (canSeekByFrame
+        && internalFrameIndex >= 0
+        && !m_frameNumberEdit->hasFocus()) {
+        const qint64 uiFrameNumber = toUiFrameNumber(internalFrameIndex);
+        m_frameNumberEdit->setText(QString::number(uiFrameNumber));
+    }
+}
+
+void MainWindow::completeMediaUiVerification()
+{
+#ifndef NDEBUG
+    if (!m_isMediaUiVerificationPending
+        || !m_hasMediaInfo
+        || !m_hasMedia
+        || !hasUsableFrameIndex()) {
+        return;
+    }
+
+    const bool hasAudio = !m_mediaInfo.audioCodec.isEmpty();
     const QString expectedAudioCodec = hasAudio
-        ? mediaInfo.audioCodec
+        ? m_mediaInfo.audioCodec
         : tr("无音频");
     const QString expectedAudioBitRate = hasAudio
-        ? formatBitRate(mediaInfo.audioBitRate)
+        ? formatBitRate(m_mediaInfo.audioBitRate)
         : tr("无音频");
+    const QString expectedFrameCount = formatFrameCount(
+        m_frameIndex.frameTimesUs.size(), FrameCountSource::Scanned);
+    const qint64 safePosition = qBound<qint64>(
+        0,
+        m_position,
+        std::numeric_limits<qint64>::max() / 1000);
+    const qint64 expectedInternalFrame = findInternalFrameAtTime(
+        m_frameIndex, safePosition * 1000);
+    const QString expectedFramePosition = tr("%1 / %2")
+        .arg(toUiFrameNumber(expectedInternalFrame))
+        .arg(expectedFrameCount);
     const bool labelsValid =
-        m_containerFormatLabel->text() == valueOrUnknown(mediaInfo.containerFormat)
-        && m_videoCodecLabel->text() == valueOrUnknown(mediaInfo.videoCodec)
+        m_containerFormatLabel->text()
+            == valueOrUnknown(m_mediaInfo.containerFormat)
+        && m_videoCodecLabel->text()
+            == valueOrUnknown(m_mediaInfo.videoCodec)
         && m_audioCodecLabel->text() == expectedAudioCodec
-        && m_averageFpsLabel->text() == formatFps(mediaInfo.averageFps)
-        && m_referenceFpsLabel->text() == formatFps(mediaInfo.referenceFps)
+        && m_averageFpsLabel->text() == formatFps(m_mediaInfo.averageFps)
+        && m_referenceFpsLabel->text()
+            == formatFps(m_mediaInfo.referenceFps)
         && m_audioBitRateLabel->text() == expectedAudioBitRate
-        && m_frameCountLabel->text()
-            == formatFrameCount(mediaInfo.frameCount,
-                                mediaInfo.frameCountSource);
+        && m_frameCountLabel->text() == expectedFrameCount
+        && m_framePositionLabel->text() == expectedFramePosition;
     const bool playerPathMatches =
-        m_playerController->videoPath() == mediaInfo.filePath;
+        m_playerController->videoPath() == m_mediaInfo.filePath;
+    const bool frameControlsValid =
+        m_frameNumberEdit->isEnabled()
+        && m_seekFrameButton->isEnabled()
+        && !m_previousFrameButton->isEnabled()
+        && m_nextFrameButton->isEnabled()
+        && m_frameNumberValidator->bottom() == 1
+        && m_frameNumberValidator->top()
+            == static_cast<int>(m_frameIndex.frameTimesUs.size())
+        && m_frameNumberEdit->text() == QStringLiteral("1");
     const bool verificationPassed = labelsValid
         && playerPathMatches
+        && frameControlsValid
         && isVisible()
         && winId() != 0
         && verifyResources();
@@ -1013,12 +1400,16 @@ void MainWindow::completeMediaUiVerification(const MediaInfo &mediaInfo)
            << "VIDEO_BIT_RATE=" << m_videoBitRateLabel->text() << '\n'
            << "AUDIO_BIT_RATE=" << m_audioBitRateLabel->text() << '\n'
            << "FRAME_COUNT=" << m_frameCountLabel->text() << '\n'
+           << "FRAME_POSITION=" << m_framePositionLabel->text() << '\n'
+           << "FRAME_INDEX_STATUS=" << m_frameIndexStatusLabel->text() << '\n'
+           << "FRAME_INDEX_SOURCE_FIRST_TIME_US="
+           << m_frameIndex.sourceFirstFrameTimeUs << '\n'
+           << "FRAME_CONTROLS_VALID="
+           << (frameControlsValid ? "true" : "false") << '\n'
            << "PLAYER_PATH_MATCH="
            << (playerPathMatches ? "true" : "false") << '\n';
     output.flush();
     QCoreApplication::exit(verificationPassed ? 0 : 1);
-#else
-    Q_UNUSED(mediaInfo)
 #endif
 }
 
@@ -1031,6 +1422,7 @@ void MainWindow::updatePlaybackControls()
     m_stopButton->setEnabled(
         m_hasMedia && m_playbackState != QMediaPlayer::StoppedState);
     m_progressSlider->setEnabled(m_hasMedia && m_duration > 0);
+    updateFrameControls();
 }
 
 void MainWindow::updateTimeLabel(qint64 position)

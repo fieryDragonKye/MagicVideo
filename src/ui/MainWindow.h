@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frame/FrameIndex.h"
 #include "media/MediaInfo.h"
 
 #include <QIcon>
@@ -9,6 +10,7 @@
 
 class QFrame;
 class QGridLayout;
+class QIntValidator;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -16,6 +18,7 @@ class QScrollArea;
 class QSlider;
 class QVideoWidget;
 class QVBoxLayout;
+class FrameIndexService;
 class MediaProbeService;
 class VideoPlayerController;
 
@@ -25,12 +28,16 @@ class MainWindow final : public QMainWindow
 
 public:
     explicit MainWindow(QWidget *parent = nullptr);
+    ~MainWindow() override;
 
 private slots:
     void openVideo();
     void playVideo();
     void pauseVideo();
     void stopVideo();
+    void seekToEnteredFrame();
+    void seekToPreviousFrame();
+    void seekToNextFrame();
     void handleMuteToggled(bool muted);
     void handleVolumeChanged(int volume);
     void handleProgressPressed();
@@ -45,6 +52,12 @@ private slots:
     void handleProbeSucceeded(const MediaInfo &mediaInfo);
     void handleProbeFailed(const QString &videoPath, const QString &message);
     void handleProbeCanceled(const QString &videoPath);
+    void handleIndexStarted(const QString &videoPath);
+    void handleIndexProgress(const QString &videoPath,
+                             qint64 parsedFrameCount);
+    void handleIndexSucceeded(const FrameIndex &frameIndex);
+    void handleIndexFailed(const QString &videoPath, const QString &message);
+    void handleIndexCanceled(const QString &videoPath);
 
 private:
     static QString formatTime(qint64 milliseconds);
@@ -70,6 +83,8 @@ private:
                        QWidget *parentWidget);
     void setupVideoArea(QWidget *parentWidget, QVBoxLayout *mainLayout);
     void setupControlArea(QWidget *parentWidget, QVBoxLayout *mainLayout);
+    void setupFrameControlArea(QWidget *parentWidget,
+                               QVBoxLayout *mainLayout);
     void setupPathArea(QWidget *parentWidget, QVBoxLayout *mainLayout);
     void setupIcons();
     void setupStartupVerification();
@@ -80,12 +95,22 @@ private:
     void connectUi();
     void connectPlayerController();
     void connectMediaProbeService();
+    void connectFrameIndexService();
     bool loadVideoFile(const QString &videoPath);
     void resetPlaybackInfo();
     void resetMediaInfo();
+    void resetFrameIndex();
     void updateMediaInfo(const MediaInfo &mediaInfo);
     void setMediaInfoStatus(const QString &statusText);
-    void completeMediaUiVerification(const MediaInfo &mediaInfo);
+    void setFrameIndexStatus(const QString &statusText);
+    bool hasUsableFrameIndex() const;
+    QString totalFrameText() const;
+    qint64 currentInternalFrameIndex() const;
+    void seekToUiFrame(qint64 uiFrameNumber);
+    void updateFrameDisplays();
+    void updateCurrentFrame(qint64 position);
+    void updateFrameControls();
+    void completeMediaUiVerification();
     void updatePlaybackControls();
     void updateTimeLabel(qint64 position);
     void setStatusText(const QString &statusText);
@@ -94,17 +119,25 @@ private:
 
     VideoPlayerController *m_playerController = nullptr;
     MediaProbeService *m_mediaProbeService = nullptr;
+    FrameIndexService *m_frameIndexService = nullptr;
     QVideoWidget *m_videoWidget = nullptr;
     QPushButton *m_openButton = nullptr;
     QPushButton *m_playButton = nullptr;
     QPushButton *m_pauseButton = nullptr;
     QPushButton *m_stopButton = nullptr;
     QPushButton *m_muteButton = nullptr;
+    QPushButton *m_previousFrameButton = nullptr;
+    QPushButton *m_nextFrameButton = nullptr;
+    QPushButton *m_seekFrameButton = nullptr;
+    QLineEdit *m_frameNumberEdit = nullptr;
+    QIntValidator *m_frameNumberValidator = nullptr;
     QSlider *m_progressSlider = nullptr;
     QSlider *m_volumeSlider = nullptr;
     QLabel *m_timeLabel = nullptr;
+    QLabel *m_framePositionLabel = nullptr;
     QLineEdit *m_pathEdit = nullptr;
     QLabel *m_statusLabel = nullptr;
+    QLabel *m_frameIndexStatusLabel = nullptr;
     QLabel *m_containerFormatLabel = nullptr;
     QLabel *m_videoCodecLabel = nullptr;
     QLabel *m_audioCodecLabel = nullptr;
@@ -118,12 +151,17 @@ private:
     QLabel *m_frameCountLabel = nullptr;
     QLabel *m_mediaInfoStatusLabel = nullptr;
     QString m_currentVideoPath;
+    MediaInfo m_mediaInfo;
+    FrameIndex m_frameIndex;
     QMediaPlayer::PlaybackState m_playbackState = QMediaPlayer::StoppedState;
     QMediaPlayer::MediaStatus m_mediaStatus = QMediaPlayer::NoMedia;
     qint64 m_position = 0;
     qint64 m_duration = 0;
+    qint64 m_lastIndexProgress = 0;
     bool m_isSeeking = false;
     bool m_hasMedia = false;
+    bool m_hasMediaInfo = false;
+    bool m_isBuildingFrameIndex = false;
     bool m_isStyleLoaded = false;
     bool m_isMediaUiVerificationPending = false;
 };
