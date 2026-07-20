@@ -1,11 +1,13 @@
 #include "ui/MainWindow.h"
 
+#include "export/FrameExportService.h"
 #include "frame/FrameIndexService.h"
 #include "media/MediaProbeService.h"
 #include "player/VideoPlayerController.h"
 
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -23,7 +25,6 @@
 #include <QScrollArea>
 #include <QSizePolicy>
 #include <QSlider>
-#include <QSpinBox>
 #include <QSplitter>
 #include <QStringList>
 #include <QTextStream>
@@ -47,6 +48,12 @@ QString runtimeFfprobePath()
     return QDir(QCoreApplication::applicationDirPath())
         .filePath(QStringLiteral("tools/ffmpeg/bin/ffprobe.exe"));
 }
+
+QString runtimeFfmpegPath()
+{
+    return QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("tools/ffmpeg/bin/ffmpeg.exe"));
+}
 }
 
 MainWindow::MainWindow(QWidget *parent)
@@ -54,6 +61,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_playerController(new VideoPlayerController(this))
     , m_mediaProbeService(new MediaProbeService(runtimeFfprobePath(), this))
     , m_frameIndexService(new FrameIndexService(runtimeFfprobePath(), this))
+    , m_frameExportService(new FrameExportService(runtimeFfmpegPath(), this))
 {
     setupUi();
     m_isStyleLoaded = loadStyleSheet();
@@ -62,11 +70,13 @@ MainWindow::MainWindow(QWidget *parent)
     connectPlayerController();
     connectMediaProbeService();
     connectFrameIndexService();
+    connectFrameExportService();
 
     m_playerController->setVideoOutput(m_videoWidget);
     m_playerController->setVolume(m_volumeSlider->value());
     resetMediaInfo();
     resetFrameIndex();
+    resetFrameExport();
     updatePlaybackControls();
     setupStartupVerification();
     setupMediaUiVerification();
@@ -74,6 +84,7 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    m_frameExportService->cancel();
     m_frameIndexService->cancel();
 }
 
@@ -102,6 +113,8 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
     }
 
     const QString absolutePath = videoFile.absoluteFilePath();
+    m_frameExportService->cancel();
+    resetFrameExport();
     m_frameIndexService->cancel();
     m_currentVideoPath = absolutePath;
     m_hasMedia = false;
@@ -182,6 +195,73 @@ void MainWindow::seekToNextFrame()
     }
 
     seekToUiFrame(toUiFrameNumber(internalFrameIndex + 1));
+}
+
+void MainWindow::exportCurrentFrame()
+{
+    const qint64 uiFrameNumber = m_currentUiFrameNumber;
+    if (!m_hasMedia
+        || !hasUsableFrameIndex()
+        || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)
+        || m_isExporting
+        || m_frameExportService->isRunning()) {
+        return;
+    }
+
+    if (hasIndexedFileChanged()) {
+        invalidateChangedFrameIndex();
+        return;
+    }
+
+    const QString pngFilter = tr("PNG 图片 (*.png)");
+    const QString jpegFilter = tr("JPEG 图片 (*.jpg *.jpeg)");
+    QString selectedFilter = pngFilter;
+    QString outputPath = QFileDialog::getSaveFileName(
+        this,
+        tr("导出当前帧"),
+        defaultExportPath(uiFrameNumber),
+        tr("%1;;%2").arg(pngFilter, jpegFilter),
+        &selectedFilter);
+    if (outputPath.isEmpty()) {
+        return;
+    }
+
+    outputPath = exportPathWithSuffix(outputPath,
+                                      selectedFilter == jpegFilter);
+    if (hasIndexedFileChanged()) {
+        invalidateChangedFrameIndex();
+        return;
+    }
+
+    if (m_playbackState == QMediaPlayer::PlayingState) {
+        m_playerController->pause();
+    }
+
+    m_activeExportVideoPath = m_currentVideoPath;
+    m_activeExportOutputPath = QFileInfo(outputPath).absoluteFilePath();
+    m_activeExportUiFrameNumber = uiFrameNumber;
+    m_isExporting = true;
+    m_isCancelingExport = false;
+    m_exportPathLabel->setText(QStringLiteral("—"));
+    setExportStatus(tr("正在导出第%1帧…").arg(uiFrameNumber));
+    updateExportControls();
+    m_frameExportService->exportFrame(m_frameIndex,
+                                      uiFrameNumber,
+                                      m_activeExportOutputPath);
+}
+
+void MainWindow::cancelFrameExport()
+{
+    if (!m_isExporting
+        || m_isCancelingExport
+        || !m_frameExportService->isRunning()) {
+        return;
+    }
+
+    m_isCancelingExport = true;
+    setExportStatus(tr("正在取消导出…"));
+    updateExportControls();
+    m_frameExportService->cancel();
 }
 
 void MainWindow::handleMuteToggled(bool muted)
@@ -437,6 +517,7 @@ void MainWindow::handleIndexSucceeded(const FrameIndex &frameIndex)
     }
 
     m_frameIndex = frameIndex;
+    recordIndexedFileInfo();
     m_lastIndexProgress = frameIndex.frameTimesUs.size();
     m_frameNumberValidator->setRange(
         1, static_cast<int>(qMin<qint64>(
@@ -459,6 +540,7 @@ void MainWindow::handleIndexFailed(const QString &videoPath,
 
     m_isBuildingFrameIndex = false;
     m_frameIndex = FrameIndex{};
+    clearIndexedFileInfo();
     setFrameIndexStatus(tr("帧索引建立失败：%1").arg(message));
     updateFrameDisplays();
 
@@ -483,8 +565,74 @@ void MainWindow::handleIndexCanceled(const QString &videoPath)
 
     m_isBuildingFrameIndex = false;
     m_frameIndex = FrameIndex{};
+    clearIndexedFileInfo();
     setFrameIndexStatus(tr("帧索引建立已取消"));
     updateFrameDisplays();
+}
+
+void MainWindow::handleExportStarted(const QString &videoPath,
+                                     qint64 uiFrameNumber,
+                                     const QString &outputPath)
+{
+    if (!isCurrentExportTask(videoPath, uiFrameNumber, outputPath)) {
+        updateExportControls();
+        return;
+    }
+
+    setExportStatus(tr("正在导出第%1帧…").arg(uiFrameNumber));
+}
+
+void MainWindow::handleExportSucceeded(const QString &videoPath,
+                                       qint64 uiFrameNumber,
+                                       const QString &outputPath)
+{
+    if (!isCurrentExportTask(videoPath, uiFrameNumber, outputPath)) {
+        updateExportControls();
+        return;
+    }
+
+    setExportStatus(tr("第%1帧导出成功。").arg(uiFrameNumber));
+    m_exportPathLabel->setText(QDir::toNativeSeparators(outputPath));
+    m_exportPathLabel->setToolTip(QDir::toNativeSeparators(outputPath));
+    finishFrameExportTask();
+}
+
+void MainWindow::handleExportFailed(const QString &videoPath,
+                                    qint64 uiFrameNumber,
+                                    const QString &message)
+{
+    if (!m_isExporting
+        || videoPath != m_activeExportVideoPath
+        || uiFrameNumber != m_activeExportUiFrameNumber
+        || m_activeExportOutputPath.isEmpty()) {
+        updateExportControls();
+        return;
+    }
+
+    setExportStatus(tr("第%1帧导出失败：%2")
+                        .arg(uiFrameNumber)
+                        .arg(message));
+    m_exportPathLabel->setText(QStringLiteral("—"));
+    m_exportPathLabel->setToolTip(QString());
+    finishFrameExportTask();
+}
+
+void MainWindow::handleExportCanceled(const QString &videoPath,
+                                      qint64 uiFrameNumber)
+{
+    if (!m_isExporting
+        || !m_isCancelingExport
+        || videoPath != m_activeExportVideoPath
+        || uiFrameNumber != m_activeExportUiFrameNumber
+        || m_activeExportOutputPath.isEmpty()) {
+        updateExportControls();
+        return;
+    }
+
+    setExportStatus(tr("已取消导出。"));
+    m_exportPathLabel->setText(QStringLiteral("—"));
+    m_exportPathLabel->setToolTip(QString());
+    finishFrameExportTask();
 }
 
 QString MainWindow::formatTime(qint64 milliseconds)
@@ -555,6 +703,18 @@ QString MainWindow::formatFrameCount(qint64 frameCount, FrameCountSource source)
 QString MainWindow::valueOrUnknown(const QString &value)
 {
     return value.isEmpty() ? tr("未知") : value;
+}
+
+QString MainWindow::exportPathWithSuffix(const QString &outputPath,
+                                         bool isJpegSelected)
+{
+    if (!QFileInfo(outputPath).suffix().isEmpty()) {
+        return outputPath;
+    }
+
+    return outputPath
+        + (isJpegSelected ? QStringLiteral(".jpg")
+                          : QStringLiteral(".png"));
 }
 
 void MainWindow::setupUi()
@@ -734,26 +894,37 @@ QFrame *MainWindow::createExportCard(QWidget *parentWidget)
     cardLayout->addWidget(
         createCardHeader(tr("帧导出"),
                          QStringLiteral(":/icons/export.svg"),
-                         tr("后续阶段"),
+                         tr("单帧导出"),
                          card));
 
-    auto *singleFrameSpinBox = new QSpinBox(card);
-    singleFrameSpinBox->setRange(1, 1);
-    singleFrameSpinBox->setEnabled(false);
-    auto *startFrameSpinBox = new QSpinBox(card);
-    startFrameSpinBox->setRange(1, 1);
-    startFrameSpinBox->setEnabled(false);
-    auto *endFrameSpinBox = new QSpinBox(card);
-    endFrameSpinBox->setRange(1, 1);
-    endFrameSpinBox->setEnabled(false);
-    formLayout->addRow(tr("单帧帧号"), singleFrameSpinBox);
-    formLayout->addRow(tr("起始帧"), startFrameSpinBox);
-    formLayout->addRow(tr("结束帧"), endFrameSpinBox);
+    m_exportFrameLabel = new QLabel(QStringLiteral("—"), card);
+    m_exportFrameLabel->setProperty("role", QStringLiteral("value"));
+    m_exportFrameLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    formLayout->addRow(tr("当前待导出帧号"), m_exportFrameLabel);
 
-    auto *exportButton = new QPushButton(tr("导出帧（后续阶段）"), card);
-    exportButton->setEnabled(false);
+    auto *buttonLayout = new QHBoxLayout;
+    m_exportFrameButton = new QPushButton(tr("导出当前帧"), card);
+    m_exportFrameButton->setObjectName(QStringLiteral("exportFrameButton"));
+    m_exportFrameButton->setProperty("primary", true);
+    m_cancelExportButton = new QPushButton(tr("取消导出"), card);
+    m_cancelExportButton->setObjectName(QStringLiteral("cancelExportButton"));
+    buttonLayout->addWidget(m_exportFrameButton, 1);
+    buttonLayout->addWidget(m_cancelExportButton);
+
+    m_exportStatusLabel = new QLabel(tr("等待导出。"), card);
+    m_exportStatusLabel->setProperty("role", QStringLiteral("muted"));
+    m_exportStatusLabel->setTextFormat(Qt::PlainText);
+    m_exportStatusLabel->setWordWrap(true);
+    m_exportPathLabel = new QLabel(QStringLiteral("—"), card);
+    m_exportPathLabel->setProperty("role", QStringLiteral("value"));
+    m_exportPathLabel->setTextFormat(Qt::PlainText);
+    m_exportPathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_exportPathLabel->setWordWrap(true);
+
     cardLayout->addLayout(formLayout);
-    cardLayout->addWidget(exportButton);
+    cardLayout->addLayout(buttonLayout);
+    cardLayout->addWidget(m_exportStatusLabel);
+    cardLayout->addWidget(m_exportPathLabel);
     return card;
 }
 
@@ -937,11 +1108,14 @@ void MainWindow::setupIcons()
     m_pauseButton->setIcon(loadIcon(QStringLiteral(":/icons/pause.svg")));
     m_stopButton->setIcon(loadIcon(QStringLiteral(":/icons/stop.svg")));
     m_muteButton->setIcon(loadIcon(QStringLiteral(":/icons/volume.svg")));
+    m_exportFrameButton->setIcon(
+        loadIcon(QStringLiteral(":/icons/export.svg")));
     m_openButton->setIconSize(iconSize);
     m_playButton->setIconSize(iconSize);
     m_pauseButton->setIconSize(iconSize);
     m_stopButton->setIconSize(iconSize);
     m_muteButton->setIconSize(iconSize);
+    m_exportFrameButton->setIconSize(iconSize);
 }
 
 bool MainWindow::loadStyleSheet()
@@ -1077,6 +1251,10 @@ void MainWindow::connectUi()
             this, &MainWindow::seekToNextFrame);
     connect(m_seekFrameButton, &QPushButton::clicked,
             this, &MainWindow::seekToEnteredFrame);
+    connect(m_exportFrameButton, &QPushButton::clicked,
+            this, &MainWindow::exportCurrentFrame);
+    connect(m_cancelExportButton, &QPushButton::clicked,
+            this, &MainWindow::cancelFrameExport);
     connect(m_muteButton, &QPushButton::toggled,
             this, &MainWindow::handleMuteToggled);
     connect(m_volumeSlider, &QSlider::valueChanged,
@@ -1129,6 +1307,18 @@ void MainWindow::connectFrameIndexService()
             this, &MainWindow::handleIndexCanceled);
 }
 
+void MainWindow::connectFrameExportService()
+{
+    connect(m_frameExportService, &FrameExportService::exportStarted,
+            this, &MainWindow::handleExportStarted);
+    connect(m_frameExportService, &FrameExportService::exportSucceeded,
+            this, &MainWindow::handleExportSucceeded);
+    connect(m_frameExportService, &FrameExportService::exportFailed,
+            this, &MainWindow::handleExportFailed);
+    connect(m_frameExportService, &FrameExportService::exportCanceled,
+            this, &MainWindow::handleExportCanceled);
+}
+
 void MainWindow::resetPlaybackInfo()
 {
     m_position = 0;
@@ -1161,6 +1351,7 @@ void MainWindow::resetMediaInfo()
 void MainWindow::resetFrameIndex()
 {
     m_frameIndex = FrameIndex{};
+    clearIndexedFileInfo();
     m_lastIndexProgress = 0;
     m_isBuildingFrameIndex = false;
     m_frameNumberValidator->setRange(1, 1);
@@ -1168,6 +1359,75 @@ void MainWindow::resetFrameIndex()
     m_frameNumberEdit->setPlaceholderText(QStringLiteral("—"));
     setFrameIndexStatus(tr("尚未建立帧索引"));
     updateFrameDisplays();
+}
+
+void MainWindow::resetFrameExport()
+{
+    clearActiveExportTask();
+    setExportStatus(tr("等待导出。"));
+    m_exportPathLabel->setText(QStringLiteral("—"));
+    m_exportPathLabel->setToolTip(QString());
+    updateExportControls();
+}
+
+void MainWindow::clearActiveExportTask()
+{
+    m_activeExportVideoPath.clear();
+    m_activeExportOutputPath.clear();
+    m_activeExportUiFrameNumber = 0;
+    m_isExporting = false;
+    m_isCancelingExport = false;
+}
+
+void MainWindow::recordIndexedFileInfo()
+{
+    clearIndexedFileInfo();
+    const QFileInfo videoFile(m_frameIndex.filePath);
+    const QDateTime lastModified = videoFile.lastModified();
+    if (!videoFile.exists()
+        || !videoFile.isFile()
+        || !videoFile.isReadable()
+        || !lastModified.isValid()) {
+        return;
+    }
+
+    m_indexedFileSize = videoFile.size();
+    m_indexedFileLastModifiedMs = lastModified.toMSecsSinceEpoch();
+    m_hasIndexedFileInfo = true;
+}
+
+void MainWindow::clearIndexedFileInfo()
+{
+    m_indexedFileSize = -1;
+    m_indexedFileLastModifiedMs = -1;
+    m_hasIndexedFileInfo = false;
+}
+
+bool MainWindow::hasIndexedFileChanged() const
+{
+    if (!m_hasIndexedFileInfo || !hasUsableFrameIndex()) {
+        return true;
+    }
+
+    const QFileInfo videoFile(m_currentVideoPath);
+    const QDateTime lastModified = videoFile.lastModified();
+    return !videoFile.exists()
+        || !videoFile.isFile()
+        || !videoFile.isReadable()
+        || !lastModified.isValid()
+        || videoFile.size() != m_indexedFileSize
+        || lastModified.toMSecsSinceEpoch()
+            != m_indexedFileLastModifiedMs;
+}
+
+void MainWindow::invalidateChangedFrameIndex()
+{
+    resetFrameIndex();
+    const QString message =
+        tr("视频文件已发生变化，请重新加载并建立帧索引");
+    setFrameIndexStatus(message);
+    setExportStatus(message);
+    updateExportControls();
 }
 
 void MainWindow::updateMediaInfo(const MediaInfo &mediaInfo)
@@ -1282,6 +1542,7 @@ void MainWindow::updateFrameDisplays()
 void MainWindow::updateCurrentFrame(qint64 position)
 {
     QString currentFrameText = QStringLiteral("—");
+    m_currentUiFrameNumber = 0;
     if (hasUsableFrameIndex()) {
         const qint64 safePosition = qBound<qint64>(
             0,
@@ -1291,6 +1552,7 @@ void MainWindow::updateCurrentFrame(qint64 position)
             m_frameIndex, safePosition * 1000);
         const qint64 uiFrameNumber = toUiFrameNumber(internalFrameIndex);
         if (uiFrameNumber > 0) {
+            m_currentUiFrameNumber = uiFrameNumber;
             currentFrameText = QString::number(uiFrameNumber);
         }
     }
@@ -1325,6 +1587,75 @@ void MainWindow::updateFrameControls()
         const qint64 uiFrameNumber = toUiFrameNumber(internalFrameIndex);
         m_frameNumberEdit->setText(QString::number(uiFrameNumber));
     }
+
+    updateExportControls();
+}
+
+void MainWindow::updateExportControls()
+{
+    const bool hasValidCurrentFrame = hasUsableFrameIndex()
+        && isValidUiFrameNumber(m_currentUiFrameNumber, m_frameIndex);
+    m_exportFrameLabel->setText(
+        hasValidCurrentFrame
+            ? QString::number(m_currentUiFrameNumber)
+            : QStringLiteral("—"));
+
+    const bool canExport = m_hasMedia
+        && hasValidCurrentFrame
+        && m_hasIndexedFileInfo
+        && !m_isExporting
+        && !m_frameExportService->isRunning();
+    m_exportFrameButton->setEnabled(canExport);
+    m_cancelExportButton->setEnabled(
+        m_isExporting
+        && !m_isCancelingExport
+        && m_frameExportService->isRunning());
+}
+
+QString MainWindow::defaultExportPath(qint64 uiFrameNumber) const
+{
+    const QFileInfo videoFile(m_currentVideoPath);
+    const QString videoName = videoFile.completeBaseName().isEmpty()
+        ? tr("视频")
+        : videoFile.completeBaseName();
+    const QString paddedFrameNumber = QStringLiteral("%1")
+                                          .arg(uiFrameNumber,
+                                               6,
+                                               10,
+                                               QLatin1Char('0'));
+    return videoFile.dir().filePath(
+        QStringLiteral("%1_frame_%2.png")
+            .arg(videoName, paddedFrameNumber));
+}
+
+bool MainWindow::isCurrentExportTask(const QString &videoPath,
+                                     qint64 uiFrameNumber,
+                                     const QString &outputPath) const
+{
+    const bool videoMatches = QString::compare(
+        QDir::cleanPath(videoPath),
+        QDir::cleanPath(m_activeExportVideoPath),
+        Qt::CaseInsensitive) == 0;
+    const bool outputMatches = QString::compare(
+        QDir::cleanPath(outputPath),
+        QDir::cleanPath(m_activeExportOutputPath),
+        Qt::CaseInsensitive) == 0;
+    return m_isExporting
+        && m_activeExportVideoPath == m_currentVideoPath
+        && videoMatches
+        && uiFrameNumber == m_activeExportUiFrameNumber
+        && outputMatches;
+}
+
+void MainWindow::finishFrameExportTask()
+{
+    clearActiveExportTask();
+    updateExportControls();
+}
+
+void MainWindow::setExportStatus(const QString &statusText)
+{
+    m_exportStatusLabel->setText(statusText);
 }
 
 void MainWindow::completeMediaUiVerification()
@@ -1378,9 +1709,31 @@ void MainWindow::completeMediaUiVerification()
         && m_frameNumberValidator->top()
             == static_cast<int>(m_frameIndex.frameTimesUs.size())
         && m_frameNumberEdit->text() == QStringLiteral("1");
+    const bool exportControlsValid = m_hasIndexedFileInfo
+        && !hasIndexedFileChanged()
+        && m_exportFrameLabel->text() == QStringLiteral("1")
+        && m_exportFrameButton->isEnabled()
+        && !m_cancelExportButton->isEnabled()
+        && m_exportStatusLabel->text() == tr("等待导出。");
+    const QString defaultFileName = QFileInfo(
+        defaultExportPath(1)).fileName();
+    const QString expectedDefaultFileName = QStringLiteral("%1_frame_000001.png")
+        .arg(QFileInfo(m_currentVideoPath).completeBaseName());
+    const bool exportPathRulesValid =
+        defaultFileName == expectedDefaultFileName
+        && exportPathWithSuffix(QStringLiteral("frame"), false)
+            == QStringLiteral("frame.png")
+        && exportPathWithSuffix(QStringLiteral("frame"), true)
+            == QStringLiteral("frame.jpg")
+        && exportPathWithSuffix(QStringLiteral("frame.png"), true)
+            == QStringLiteral("frame.png")
+        && exportPathWithSuffix(QStringLiteral("frame.jpeg"), false)
+            == QStringLiteral("frame.jpeg");
     const bool verificationPassed = labelsValid
         && playerPathMatches
         && frameControlsValid
+        && exportControlsValid
+        && exportPathRulesValid
         && isVisible()
         && winId() != 0
         && verifyResources();
@@ -1406,6 +1759,11 @@ void MainWindow::completeMediaUiVerification()
            << m_frameIndex.sourceFirstFrameTimeUs << '\n'
            << "FRAME_CONTROLS_VALID="
            << (frameControlsValid ? "true" : "false") << '\n'
+           << "EXPORT_CONTROLS_VALID="
+           << (exportControlsValid ? "true" : "false") << '\n'
+           << "EXPORT_PATH_RULES_VALID="
+           << (exportPathRulesValid ? "true" : "false") << '\n'
+           << "DEFAULT_EXPORT_FILE=" << defaultFileName << '\n'
            << "PLAYER_PATH_MATCH="
            << (playerPathMatches ? "true" : "false") << '\n';
     output.flush();
