@@ -1,7 +1,10 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
+#include <QTemporaryDir>
 #include <QTextStream>
 #include <QTimer>
 #include <QUuid>
@@ -15,6 +18,7 @@
 
 #ifndef NDEBUG
 #include "export/FrameExportService.h"
+#include "export/FrameSequenceExportService.h"
 #include "frame/FrameIndexService.h"
 #include "player/VideoPlayerController.h"
 
@@ -706,6 +710,523 @@ int runFrameExportVerification(QApplication &application,
     });
     return application.exec();
 }
+
+struct SequenceOutputSummary
+{
+    qint64 pngCount = 0;
+    qint64 csvDataRows = 0;
+    qint64 firstSourceTimeUs = 0;
+    qint64 firstSequenceTimeUs = 0;
+    qint64 firstDurationUs = 0;
+    qint64 lastSourceTimeUs = 0;
+    qint64 lastSequenceTimeUs = 0;
+    qint64 lastDurationUs = 0;
+    QString firstFileName;
+    QString lastFileName;
+    QSize imageSize;
+};
+
+struct SequenceFailureValidation
+{
+    int failureCount = 0;
+    bool isPassed = false;
+    bool isUnwritableCheckExecuted = false;
+};
+
+QString sequenceFrameFileName(qint64 uiFrameNumber)
+{
+    return QStringLiteral("frame_%1.png")
+        .arg(uiFrameNumber, 6, 10, QLatin1Char('0'));
+}
+
+bool checkedSequenceAdd(qint64 left, qint64 right, qint64 *result)
+{
+    if ((right > 0
+         && left > std::numeric_limits<qint64>::max() - right)
+        || (right < 0
+            && left < std::numeric_limits<qint64>::min() - right)) {
+        return false;
+    }
+
+    *result = left + right;
+    return true;
+}
+
+bool checkedSequenceSubtract(qint64 left,
+                             qint64 right,
+                             qint64 *result)
+{
+    if ((right > 0
+         && left < std::numeric_limits<qint64>::min() + right)
+        || (right < 0
+            && left > std::numeric_limits<qint64>::max() + right)) {
+        return false;
+    }
+
+    *result = left - right;
+    return true;
+}
+
+bool expectedFrameDurationUs(const FrameIndex &frameIndex,
+                             qint64 internalFrame,
+                             qint64 *durationUs)
+{
+    const qint64 frameCount = static_cast<qint64>(
+        frameIndex.frameTimesUs.size());
+    const qint64 frameTime = frameIndex.frameTimesUs.at(
+        static_cast<qsizetype>(internalFrame));
+    if (internalFrame + 1 < frameCount) {
+        return checkedSequenceSubtract(
+                   frameIndex.frameTimesUs.at(
+                       static_cast<qsizetype>(internalFrame + 1)),
+                   frameTime,
+                   durationUs)
+            && *durationUs > 0;
+    }
+
+    if (frameIndex.mediaDurationUs > frameTime) {
+        return checkedSequenceSubtract(frameIndex.mediaDurationUs,
+                                       frameTime,
+                                       durationUs)
+            && *durationUs > 0;
+    }
+
+    if (internalFrame <= 0) {
+        return false;
+    }
+
+    return checkedSequenceSubtract(
+               frameTime,
+               frameIndex.frameTimesUs.at(
+                   static_cast<qsizetype>(internalFrame - 1)),
+               durationUs)
+        && *durationUs > 0;
+}
+
+bool validateSequenceOutput(const FrameIndex &frameIndex,
+                            qint64 startUiFrame,
+                            qint64 endUiFrame,
+                            const QString &outputDirectory,
+                            SequenceOutputSummary *summary,
+                            QString *errorMessage)
+{
+    const QDir directory(outputDirectory);
+    if (!directory.exists()) {
+        *errorMessage = QStringLiteral("Final output directory is missing.");
+        return false;
+    }
+
+    const qint64 startInternalFrame = toInternalFrameIndex(startUiFrame);
+    const qint64 endInternalFrame = toInternalFrameIndex(endUiFrame);
+    const qint64 expectedCount = endUiFrame - startUiFrame + 1;
+    const QStringList pngFiles = directory.entryList(
+        {QStringLiteral("frame_*.png")}, QDir::Files, QDir::Name);
+    if (pngFiles.size() != expectedCount) {
+        *errorMessage = QStringLiteral("Unexpected PNG count.");
+        return false;
+    }
+
+    QSize expectedImageSize;
+    for (qint64 offset = 0; offset < expectedCount; ++offset) {
+        const qint64 internalFrame = startInternalFrame + offset;
+        const qint64 uiFrame = toUiFrameNumber(internalFrame);
+        const QString expectedFileName = sequenceFrameFileName(uiFrame);
+        if (pngFiles.at(static_cast<qsizetype>(offset))
+            != expectedFileName) {
+            *errorMessage = QStringLiteral("PNG file names are not continuous.");
+            return false;
+        }
+
+        const QString framePath = directory.filePath(expectedFileName);
+        const QFileInfo frameFile(framePath);
+        QImageReader imageReader(framePath);
+        const QSize imageSize = imageReader.size();
+        if (!frameFile.exists()
+            || frameFile.size() <= 0
+            || !imageSize.isValid()) {
+            *errorMessage = QStringLiteral("PNG validation failed.");
+            return false;
+        }
+
+        if (!expectedImageSize.isValid()) {
+            expectedImageSize = imageSize;
+        } else if (imageSize != expectedImageSize) {
+            *errorMessage = QStringLiteral("PNG dimensions are inconsistent.");
+            return false;
+        }
+    }
+
+    QFile csvFile(directory.filePath(QStringLiteral("frame_index.csv")));
+    if (!csvFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        *errorMessage = QStringLiteral("frame_index.csv is missing.");
+        return false;
+    }
+
+    const QStringList csvLines = QString::fromUtf8(csvFile.readAll())
+                                     .split(QLatin1Char('\n'),
+                                            Qt::SkipEmptyParts);
+    const QString expectedHeader = QStringLiteral(
+        "ui_frame,internal_index,source_time_us,sequence_time_us,duration_us,file_name");
+    if (csvLines.isEmpty()
+        || csvLines.first() != expectedHeader
+        || csvLines.size() != expectedCount + 1) {
+        *errorMessage = QStringLiteral("CSV row count or header is invalid.");
+        return false;
+    }
+
+    const qint64 firstFrameTime = frameIndex.frameTimesUs.at(
+        static_cast<qsizetype>(startInternalFrame));
+    for (qint64 offset = 0; offset < expectedCount; ++offset) {
+        const qint64 internalFrame = startInternalFrame + offset;
+        const qint64 uiFrame = toUiFrameNumber(internalFrame);
+        const qint64 normalizedTime = frameIndex.frameTimesUs.at(
+            static_cast<qsizetype>(internalFrame));
+        qint64 sourceTime = 0;
+        qint64 sequenceTime = 0;
+        qint64 durationUs = 0;
+        if (!checkedSequenceAdd(frameIndex.sourceFirstFrameTimeUs,
+                                normalizedTime,
+                                &sourceTime)
+            || !checkedSequenceSubtract(normalizedTime,
+                                        firstFrameTime,
+                                        &sequenceTime)
+            || !expectedFrameDurationUs(frameIndex,
+                                        internalFrame,
+                                        &durationUs)) {
+            *errorMessage = QStringLiteral(
+                "Expected CSV timing calculation failed.");
+            return false;
+        }
+
+        const QStringList values = csvLines.at(
+            static_cast<qsizetype>(offset + 1)).split(QLatin1Char(','));
+        if (values.size() != 6
+            || values.at(0).toLongLong() != uiFrame
+            || values.at(1).toLongLong() != internalFrame
+            || values.at(2).toLongLong() != sourceTime
+            || values.at(3).toLongLong() != sequenceTime
+            || values.at(4).toLongLong() != durationUs
+            || values.at(4).toLongLong() <= 0
+            || values.at(5) != sequenceFrameFileName(uiFrame)) {
+            *errorMessage = QStringLiteral("CSV content does not match FrameIndex.");
+            return false;
+        }
+
+        if (offset == 0) {
+            summary->firstSourceTimeUs = sourceTime;
+            summary->firstSequenceTimeUs = sequenceTime;
+            summary->firstDurationUs = durationUs;
+        }
+        if (offset == expectedCount - 1) {
+            summary->lastSourceTimeUs = sourceTime;
+            summary->lastSequenceTimeUs = sequenceTime;
+            summary->lastDurationUs = durationUs;
+        }
+    }
+
+    summary->pngCount = pngFiles.size();
+    summary->csvDataRows = csvLines.size() - 1;
+    summary->firstFileName = sequenceFrameFileName(startUiFrame);
+    summary->lastFileName = sequenceFrameFileName(endUiFrame);
+    summary->imageSize = expectedImageSize;
+    return endInternalFrame >= startInternalFrame;
+}
+
+SequenceFailureValidation validateFrameSequenceExportFailures(
+    const FrameIndex &frameIndex,
+    const QString &outputDirectory)
+{
+    SequenceFailureValidation result;
+    const QFileInfo requestedOutput(outputDirectory);
+    const QDir requestedParent(requestedOutput.absolutePath());
+    QTemporaryDir validationRoot(requestedParent.filePath(
+        QStringLiteral(".videomagic-sequence-validation-XXXXXX")));
+    if (!validationRoot.isValid()) {
+        return result;
+    }
+
+    FrameSequenceExportService validationService(runtimeFfmpegPath());
+    bool didUnexpectedlyStart = false;
+    QObject::connect(
+        &validationService,
+        &FrameSequenceExportService::exportStarted,
+        &validationService,
+        [&](const QString &, qint64, qint64, const QString &) {
+            didUnexpectedlyStart = true;
+        });
+    QObject::connect(
+        &validationService,
+        &FrameSequenceExportService::exportFailed,
+        &validationService,
+        [&](const QString &, qint64, qint64, const QString &message) {
+            if (!message.isEmpty()) {
+                ++result.failureCount;
+            }
+        });
+
+    const QDir rootDirectory(validationRoot.path());
+    QStringList outputsThatMustNotExist;
+    const auto verifyFailure = [&](const FrameIndex &testIndex,
+                                   qint64 startFrame,
+                                   qint64 endFrame,
+                                   const QString &directoryPath) {
+        outputsThatMustNotExist.append(directoryPath);
+        validationService.exportRange(testIndex,
+                                      startFrame,
+                                      endFrame,
+                                      directoryPath);
+    };
+
+    FrameIndex incompleteIndex = frameIndex;
+    incompleteIndex.isComplete = false;
+    verifyFailure(incompleteIndex,
+                  1,
+                  1,
+                  rootDirectory.filePath(QStringLiteral("incomplete")));
+
+    FrameIndex missingInputIndex = frameIndex;
+    missingInputIndex.filePath = rootDirectory.filePath(
+        QStringLiteral("missing-input.mp4"));
+    verifyFailure(missingInputIndex,
+                  1,
+                  1,
+                  rootDirectory.filePath(QStringLiteral("missing-input")));
+
+    verifyFailure(frameIndex,
+                  0,
+                  1,
+                  rootDirectory.filePath(QStringLiteral("start-zero")));
+    verifyFailure(
+        frameIndex,
+        1,
+        static_cast<qint64>(frameIndex.frameTimesUs.size()) + 1,
+        rootDirectory.filePath(QStringLiteral("end-too-large")));
+    verifyFailure(frameIndex,
+                  2,
+                  1,
+                  rootDirectory.filePath(QStringLiteral("reversed")));
+    verifyFailure(frameIndex,
+                  1,
+                  1,
+                  rootDirectory.filePath(
+                      QStringLiteral("missing-parent/output")));
+
+    const QString nonemptyPath = rootDirectory.filePath(
+        QStringLiteral("nonempty"));
+    rootDirectory.mkdir(QStringLiteral("nonempty"));
+    QFile markerFile(QDir(nonemptyPath).filePath(QStringLiteral("keep.txt")));
+    if (markerFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        markerFile.write("keep\n");
+        markerFile.close();
+    }
+    validationService.exportRange(frameIndex, 1, 1, nonemptyPath);
+
+    const QString unwritablePath = rootDirectory.filePath(
+        QStringLiteral("unwritable"));
+    rootDirectory.mkdir(QStringLiteral("unwritable"));
+    const QFileDevice::Permissions originalPermissions = QFile::permissions(
+        unwritablePath);
+    QFile::setPermissions(unwritablePath,
+                          QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+    if (!QFileInfo(unwritablePath).isWritable()) {
+        result.isUnwritableCheckExecuted = true;
+        validationService.exportRange(frameIndex, 1, 1, unwritablePath);
+    }
+    QFile::setPermissions(unwritablePath, originalPermissions);
+
+    bool noUnexpectedOutput = true;
+    for (const QString &path : outputsThatMustNotExist) {
+        if (QFileInfo::exists(path)) {
+            noUnexpectedOutput = false;
+            break;
+        }
+    }
+    const bool noTemporaryDirectory = rootDirectory.entryList(
+        {QStringLiteral(".videomagic-sequence-*")},
+        QDir::Dirs | QDir::NoDotAndDotDot).isEmpty();
+    const int expectedFailureCount = result.isUnwritableCheckExecuted ? 8 : 7;
+    result.isPassed = result.failureCount == expectedFailureCount
+        && !didUnexpectedlyStart
+        && !validationService.isRunning()
+        && noUnexpectedOutput
+        && noTemporaryDirectory
+        && markerFile.exists();
+    return result;
+}
+
+int runFrameSequenceExportVerification(QApplication &application,
+                                       const QString &videoPath,
+                                       qint64 startUiFrame,
+                                       qint64 endUiFrame,
+                                       const QString &outputDirectory)
+{
+    FrameIndexService indexService(runtimeFfprobePath());
+    FrameSequenceExportService exportService(runtimeFfmpegPath());
+    QTimer verificationTimeout;
+    verificationTimeout.setSingleShot(true);
+    FrameIndex verifiedFrameIndex;
+    qint64 startInternalFrame = -1;
+    qint64 endInternalFrame = -1;
+    SequenceFailureValidation failureValidation;
+
+    const auto finishWithError = [&](int exitCode,
+                                     const QString &message) {
+        verificationTimeout.stop();
+        indexService.cancel();
+        exportService.cancel();
+        QTextStream errorOutput(stderr);
+        errorOutput << "FRAME_SEQUENCE_EXPORT_RESULT=failure\n"
+                    << "START_UI_FRAME=" << startUiFrame << '\n'
+                    << "END_UI_FRAME=" << endUiFrame << '\n'
+                    << "ERROR=" << message << '\n';
+        errorOutput.flush();
+        application.exit(exitCode);
+    };
+
+    QObject::connect(
+        &indexService,
+        &FrameIndexService::indexSucceeded,
+        &application,
+        [&](const FrameIndex &frameIndex) {
+            failureValidation = validateFrameSequenceExportFailures(
+                frameIndex, outputDirectory);
+            if (!failureValidation.isPassed) {
+                finishWithError(3,
+                                QStringLiteral(
+                                    "Sequence export validation checks failed."));
+                return;
+            }
+
+            verifiedFrameIndex = frameIndex;
+            startInternalFrame = isValidUiFrameNumber(startUiFrame, frameIndex)
+                ? toInternalFrameIndex(startUiFrame)
+                : -1;
+            endInternalFrame = isValidUiFrameNumber(endUiFrame, frameIndex)
+                ? toInternalFrameIndex(endUiFrame)
+                : -1;
+            exportService.exportRange(frameIndex,
+                                      startUiFrame,
+                                      endUiFrame,
+                                      outputDirectory);
+        });
+    QObject::connect(
+        &indexService,
+        &FrameIndexService::indexFailed,
+        &application,
+        [&](const QString &, const QString &message) {
+            finishWithError(1,
+                            QStringLiteral("Frame index failed: ") + message);
+        });
+    QObject::connect(
+        &indexService,
+        &FrameIndexService::indexCanceled,
+        &application,
+        [&](const QString &) {
+            finishWithError(2,
+                            QStringLiteral("Frame index was canceled."));
+        });
+    QObject::connect(
+        &exportService,
+        &FrameSequenceExportService::exportProgress,
+        &application,
+        [](qint64 exportedCount,
+           qint64 totalCount,
+           qint64 currentUiFrame) {
+            QTextStream output(stdout);
+            output << "FRAME_SEQUENCE_EXPORT_PROGRESS="
+                   << exportedCount << '/' << totalCount
+                   << " CURRENT_UI_FRAME=" << currentUiFrame << '\n';
+            output.flush();
+        });
+    QObject::connect(
+        &exportService,
+        &FrameSequenceExportService::exportSucceeded,
+        &application,
+        [&](const QString &inputPath,
+            qint64 returnedStartUiFrame,
+            qint64 returnedEndUiFrame,
+            const QString &finalOutputDirectory) {
+            SequenceOutputSummary summary;
+            QString validationError;
+            const bool outputIsValid = validateSequenceOutput(
+                verifiedFrameIndex,
+                returnedStartUiFrame,
+                returnedEndUiFrame,
+                finalOutputDirectory,
+                &summary,
+                &validationError);
+            verificationTimeout.stop();
+            QTextStream output(stdout);
+            output << "FRAME_SEQUENCE_EXPORT_RESULT="
+                   << (outputIsValid ? "success" : "failure") << '\n'
+                   << "INPUT_PATH=" << inputPath << '\n'
+                   << "OUTPUT_DIRECTORY=" << finalOutputDirectory << '\n'
+                   << "START_UI_FRAME=" << returnedStartUiFrame << '\n'
+                   << "END_UI_FRAME=" << returnedEndUiFrame << '\n'
+                   << "START_INTERNAL_FRAME=" << startInternalFrame << '\n'
+                   << "END_INTERNAL_FRAME=" << endInternalFrame << '\n'
+                   << "EXPECTED_COUNT="
+                   << returnedEndUiFrame - returnedStartUiFrame + 1 << '\n'
+                   << "ACTUAL_PNG_COUNT=" << summary.pngCount << '\n'
+                   << "CSV_DATA_ROWS=" << summary.csvDataRows << '\n'
+                   << "FIRST_SOURCE_TIME_US="
+                   << summary.firstSourceTimeUs << '\n'
+                   << "FIRST_SEQUENCE_TIME_US="
+                   << summary.firstSequenceTimeUs << '\n'
+                   << "FIRST_DURATION_US="
+                   << summary.firstDurationUs << '\n'
+                   << "LAST_SOURCE_TIME_US="
+                   << summary.lastSourceTimeUs << '\n'
+                   << "LAST_SEQUENCE_TIME_US="
+                   << summary.lastSequenceTimeUs << '\n'
+                   << "LAST_DURATION_US="
+                   << summary.lastDurationUs << '\n'
+                   << "FIRST_FILE=" << summary.firstFileName << '\n'
+                   << "LAST_FILE=" << summary.lastFileName << '\n'
+                   << "WIDTH=" << summary.imageSize.width() << '\n'
+                   << "HEIGHT=" << summary.imageSize.height() << '\n'
+                   << "FFMPEG_EXIT_CODE=0\n"
+                   << "FFMPEG_EXIT_STATUS=normal\n"
+                   << "VALIDATION_FAILURE_COUNT="
+                   << failureValidation.failureCount << '\n'
+                   << "UNWRITABLE_CHECK_EXECUTED="
+                   << (failureValidation.isUnwritableCheckExecuted
+                           ? "true" : "false") << '\n';
+            if (!outputIsValid) {
+                output << "ERROR=" << validationError << '\n';
+            }
+            output.flush();
+            application.exit(outputIsValid ? 0 : 3);
+        });
+    QObject::connect(
+        &exportService,
+        &FrameSequenceExportService::exportFailed,
+        &application,
+        [&](const QString &, qint64, qint64, const QString &message) {
+            finishWithError(1, message);
+        });
+    QObject::connect(
+        &exportService,
+        &FrameSequenceExportService::exportCanceled,
+        &application,
+        [&](const QString &, qint64, qint64) {
+            finishWithError(2, QStringLiteral("Sequence export was canceled."));
+        });
+    QObject::connect(&verificationTimeout,
+                     &QTimer::timeout,
+                     &application,
+                     [&]() {
+        finishWithError(1,
+                        QStringLiteral(
+                            "Sequence export verification timed out."));
+    });
+
+    verificationTimeout.start(180000);
+    QTimer::singleShot(0, &indexService, [&]() {
+        indexService.buildIndex(videoPath);
+    });
+    return application.exec();
+}
 }
 #endif
 
@@ -780,6 +1301,41 @@ int main(int argc, char *argv[])
             arguments.at(verifyFrameExport + 1),
             uiFrameNumber,
             arguments.at(verifyFrameExport + 3));
+    }
+
+    const int verifyFrameSequenceExport = arguments.indexOf(
+        QStringLiteral("--verify-frame-sequence-export"));
+    if (verifyFrameSequenceExport >= 0) {
+        if (verifyFrameSequenceExport + 4 >= arguments.size()) {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-frame-sequence-export "
+                           "<video path> <start UI frame> <end UI frame> "
+                           "<output directory>\n";
+            errorOutput.flush();
+            return 2;
+        }
+
+        bool isStartFrameValid = false;
+        bool isEndFrameValid = false;
+        const qint64 startUiFrame =
+            arguments.at(verifyFrameSequenceExport + 2)
+                .toLongLong(&isStartFrameValid);
+        const qint64 endUiFrame =
+            arguments.at(verifyFrameSequenceExport + 3)
+                .toLongLong(&isEndFrameValid);
+        if (!isStartFrameValid || !isEndFrameValid) {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Invalid start or end UI frame number.\n";
+            errorOutput.flush();
+            return 2;
+        }
+
+        return runFrameSequenceExportVerification(
+            application,
+            arguments.at(verifyFrameSequenceExport + 1),
+            startUiFrame,
+            endUiFrame,
+            arguments.at(verifyFrameSequenceExport + 4));
     }
 #endif
 

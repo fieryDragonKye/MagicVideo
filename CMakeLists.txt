@@ -22,6 +22,8 @@ qt_add_executable(VideoMagic WIN32
     src/main.cpp
     src/export/FrameExportService.cpp
     src/export/FrameExportService.h
+    src/export/FrameSequenceExportService.cpp
+    src/export/FrameSequenceExportService.h
     src/frame/FrameIndex.h
     src/frame/FrameIndexService.cpp
     src/frame/FrameIndexService.h

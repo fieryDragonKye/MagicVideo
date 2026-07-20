@@ -64,3 +64,6 @@ tests/frame_index/output/
 
 # 单帧导出验证输出
 tests/frame_export/output/
+
+# 帧序列导出验证输出
+tests/frame_sequence/output/
