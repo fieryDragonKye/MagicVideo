@@ -2,6 +2,7 @@
 
 #include "frame/FrameIndex.h"
 #include "media/MediaInfo.h"
+#include "transcode/VideoTranscodeService.h"
 
 #include <QElapsedTimer>
 #include <QIcon>
@@ -10,6 +11,8 @@
 #include <QString>
 
 class QFrame;
+class QComboBox;
+class QDoubleSpinBox;
 class QGridLayout;
 class QIntValidator;
 class QLabel;
@@ -17,6 +20,7 @@ class QLineEdit;
 class QProgressBar;
 class QPushButton;
 class QScrollArea;
+class QSize;
 class QSlider;
 class QTimer;
 class QVideoWidget;
@@ -55,6 +59,12 @@ private slots:
     void selectFrameSequenceVideoOutput();
     void createFrameSequenceVideo();
     void cancelFrameSequenceVideo();
+    void selectTranscodeOutput();
+    void startVideoTranscode();
+    void cancelVideoTranscode();
+    void handleTranscodeFormatChanged();
+    void handleTranscodeResolutionChanged();
+    void handleTranscodeFrameRateChanged();
     void handleMuteToggled(bool muted);
     void handleVolumeChanged(int volume);
     void handleProgressPressed();
@@ -123,6 +133,17 @@ private slots:
                                    const QString &message);
     void handleVideoCreationCanceled(const QString &sequenceDirectory,
                                      const QString &outputFilePath);
+    void handleTranscodeStarted(const VideoTranscodeRequest &request,
+                                qint64 totalDurationUs,
+                                bool isUpscaling);
+    void handleTranscodeProgress(qint64 processedFrames,
+                                 qint64 outputTimeUs,
+                                 qint64 totalDurationUs);
+    void handleTranscodeSucceeded(const VideoTranscodeRequest &request,
+                                  const VideoTranscodeResult &result);
+    void handleTranscodeFailed(const VideoTranscodeRequest &request,
+                               const QString &message);
+    void handleTranscodeCanceled(const VideoTranscodeRequest &request);
     void handleFrameSeekTimeout();
 
 private:
@@ -135,6 +156,9 @@ private:
                                         bool isJpegSelected);
     static QString mp4PathWithSuffix(const QString &outputPath);
     static QString formatDurationUs(qint64 durationUs);
+    static QString transcodePathWithSuffix(const QString &outputPath,
+                                           const QString &suffix);
+    static QString conciseTranscodeError(const QString &message);
 
     void setupUi();
     QFrame *createHeader(QWidget *parentWidget);
@@ -165,6 +189,7 @@ private:
     void setupStartupVerification();
     void setupMediaUiVerification();
     void setupFrameSequenceVideoUiVerification();
+    void setupVideoTranscodeUiVerification();
     void setupPlaybackDiagnostics();
     bool loadStyleSheet();
     QIcon loadIcon(const QString &resourcePath) const;
@@ -176,6 +201,7 @@ private:
     void connectFrameExportService();
     void connectFrameSequenceExportService();
     void connectFrameSequenceVideoService();
+    void connectVideoTranscodeService();
     bool loadVideoFile(const QString &videoPath);
     void resetPlaybackInfo();
     void resetMediaInfo();
@@ -183,10 +209,13 @@ private:
     void resetFrameExport();
     void resetFrameSequenceExport();
     void resetFrameSequenceVideoTask(bool clearSelection);
+    void resetVideoTranscodeTask(bool resetParameters);
     void resetFrameSequenceRange();
     void clearActiveExportTask();
     void clearActiveFrameSequenceExportTask();
     void clearActiveFrameSequenceVideoTask();
+    void clearActiveVideoTranscodeTask();
+    bool hasTranscodeSourceFileChanged() const;
     void recordIndexedFileInfo();
     void clearIndexedFileInfo();
     bool hasIndexedFileChanged() const;
@@ -208,6 +237,9 @@ private:
     void updateExportControls();
     void updateFrameSequenceExportControls();
     void updateFrameSequenceVideoControls();
+    void updateVideoTranscodeControls();
+    void updateTranscodeInputDisplay();
+    void updateEstimatedTranscodeSize();
     QString defaultExportPath(qint64 uiFrameNumber) const;
     QString frameSequenceDirectoryName(qint64 startUiFrame,
                                        qint64 endUiFrame) const;
@@ -245,8 +277,22 @@ private:
         const QString &outputFilePath) const;
     void finishFrameSequenceVideoTask();
     void setFrameSequenceVideoStatus(const QString &statusText);
+    QString transcodeOutputSuffix() const;
+    QString defaultTranscodeOutputPath() const;
+    QSize transcodeResolutionBoundary() const;
+    QSize estimatedTranscodeSize(const QSize &sourceSize,
+                                 const QSize &boundary) const;
+    double selectedTranscodeFrameRate() const;
+    bool isTranscodeUpscaling() const;
+    bool validateTranscodeRequest(VideoTranscodeRequest *request,
+                                  QString *errorMessage) const;
+    bool isCurrentTranscodeTask(
+        const VideoTranscodeRequest &request) const;
+    void finishVideoTranscodeTask();
+    void setVideoTranscodeStatus(const QString &statusText);
     void completeFrameSequenceVideoUiVerification(
         const QString &sequenceDirectory);
+    void completeVideoTranscodeUiVerification();
     void completeMediaUiVerification();
     void updatePlaybackControls();
     void updateTimeLabel(qint64 position);
@@ -265,6 +311,7 @@ private:
     FrameExportService *m_frameExportService = nullptr;
     FrameSequenceExportService *m_frameSequenceExportService = nullptr;
     FrameSequenceVideoService *m_frameSequenceVideoService = nullptr;
+    VideoTranscodeService *m_videoTranscodeService = nullptr;
     QTimer *m_frameSeekTimeoutTimer = nullptr;
     QVideoWidget *m_videoWidget = nullptr;
     QPushButton *m_openButton = nullptr;
@@ -286,6 +333,9 @@ private:
     QPushButton *m_selectSequenceVideoOutputButton = nullptr;
     QPushButton *m_createSequenceVideoButton = nullptr;
     QPushButton *m_cancelSequenceVideoButton = nullptr;
+    QPushButton *m_selectTranscodeOutputButton = nullptr;
+    QPushButton *m_startTranscodeButton = nullptr;
+    QPushButton *m_cancelTranscodeButton = nullptr;
     QLineEdit *m_frameNumberEdit = nullptr;
     QLineEdit *m_sequenceStartEdit = nullptr;
     QLineEdit *m_sequenceEndEdit = nullptr;
@@ -324,6 +374,20 @@ private:
     QLabel *m_sequenceVideoTimeLabel = nullptr;
     QLabel *m_sequenceVideoStatusLabel = nullptr;
     QLineEdit *m_sequenceVideoResultEdit = nullptr;
+    QLineEdit *m_transcodeInputEdit = nullptr;
+    QComboBox *m_transcodeFormatCombo = nullptr;
+    QComboBox *m_transcodeResolutionCombo = nullptr;
+    QComboBox *m_transcodeFrameRateCombo = nullptr;
+    QDoubleSpinBox *m_transcodeCustomFpsSpin = nullptr;
+    QLabel *m_transcodeSourceInfoLabel = nullptr;
+    QLabel *m_transcodeEstimatedSizeLabel = nullptr;
+    QLabel *m_transcodeFrameRateHintLabel = nullptr;
+    QLineEdit *m_transcodeOutputEdit = nullptr;
+    QProgressBar *m_transcodeProgressBar = nullptr;
+    QLabel *m_transcodeFrameCountLabel = nullptr;
+    QLabel *m_transcodeTimeLabel = nullptr;
+    QLabel *m_transcodeStatusLabel = nullptr;
+    QLineEdit *m_transcodeResultEdit = nullptr;
     QString m_currentVideoPath;
     QString m_activeExportVideoPath;
     QString m_activeExportOutputPath;
@@ -333,6 +397,8 @@ private:
     QString m_selectedSequenceVideoOutputPath;
     QString m_activeSequenceVideoDirectory;
     QString m_activeSequenceVideoOutputPath;
+    QString m_selectedTranscodeOutputPath;
+    VideoTranscodeRequest m_activeTranscodeRequest;
     MediaInfo m_mediaInfo;
     FrameIndex m_frameIndex;
     QMediaPlayer::PlaybackState m_playbackState = QMediaPlayer::StoppedState;
@@ -352,6 +418,9 @@ private:
     qint64 m_sequenceVideoTotalFrames = 0;
     qint64 m_sequenceVideoOutputTimeUs = 0;
     qint64 m_sequenceVideoTotalDurationUs = 0;
+    qint64 m_transcodeProcessedFrames = 0;
+    qint64 m_transcodeOutputTimeUs = 0;
+    qint64 m_transcodeTotalDurationUs = 0;
     qint64 m_indexedFileSize = -1;
     qint64 m_indexedFileLastModifiedMs = -1;
     bool m_isSeeking = false;
@@ -365,9 +434,13 @@ private:
     bool m_isCancelingSequenceExport = false;
     bool m_isCreatingSequenceVideo = false;
     bool m_isCancelingSequenceVideo = false;
+    bool m_isTranscoding = false;
+    bool m_isCancelingTranscode = false;
     bool m_hasIndexedFileInfo = false;
     bool m_isStyleLoaded = false;
     bool m_isMediaUiVerificationPending = false;
+    bool m_isTranscodeUiVerificationPending = false;
+    bool m_transcodeUiInitialStateValid = false;
     bool m_isPlaybackDiagnosticEnabled = false;
     float m_lastLoggedBufferProgress = -1.0F;
     qint64 m_probeDiagnosticStartMs = -1;

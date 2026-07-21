@@ -12,6 +12,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -30,6 +31,8 @@
 #include <QRegularExpressionValidator>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSignalBlocker>
+#include <QSize>
 #include <QSizePolicy>
 #include <QSlider>
 #include <QSplitter>
@@ -43,7 +46,9 @@
 #include <QDebug>
 #include <QtGlobal>
 
+#include <algorithm>
 #include <cstdio>
+#include <cmath>
 #include <limits>
 
 namespace
@@ -123,6 +128,10 @@ MainWindow::MainWindow(QWidget *parent)
           new FrameSequenceVideoService(runtimeFfmpegPath(),
                                         runtimeFfprobePath(),
                                         this))
+    , m_videoTranscodeService(
+          new VideoTranscodeService(runtimeFfmpegPath(),
+                                    runtimeFfprobePath(),
+                                    this))
     , m_frameSeekTimeoutTimer(new QTimer(this))
 {
     m_frameSeekTimeoutTimer->setSingleShot(true);
@@ -140,6 +149,7 @@ MainWindow::MainWindow(QWidget *parent)
     connectFrameExportService();
     connectFrameSequenceExportService();
     connectFrameSequenceVideoService();
+    connectVideoTranscodeService();
 
     m_playerController->setVideoOutput(m_videoWidget);
     m_playerController->setVolume(m_volumeSlider->value());
@@ -148,15 +158,18 @@ MainWindow::MainWindow(QWidget *parent)
     resetFrameExport();
     resetFrameSequenceExport();
     resetFrameSequenceVideoTask(true);
+    resetVideoTranscodeTask(true);
     updatePlaybackControls();
     setupPlaybackDiagnostics();
     setupStartupVerification();
     setupMediaUiVerification();
     setupFrameSequenceVideoUiVerification();
+    setupVideoTranscodeUiVerification();
 }
 
 MainWindow::~MainWindow()
 {
+    m_videoTranscodeService->cancel();
     m_frameSequenceVideoService->cancel();
     m_frameSequenceExportService->cancel();
     m_frameExportService->cancel();
@@ -166,7 +179,9 @@ MainWindow::~MainWindow()
 void MainWindow::openVideo()
 {
     if (m_isCreatingSequenceVideo
-        || m_frameSequenceVideoService->isRunning()) {
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -186,7 +201,9 @@ void MainWindow::openVideo()
 bool MainWindow::loadVideoFile(const QString &videoPath)
 {
     if (m_isCreatingSequenceVideo
-        || m_frameSequenceVideoService->isRunning()) {
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return false;
     }
 
@@ -215,6 +232,8 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
     resetPlaybackInfo();
     resetMediaInfo();
     resetFrameIndex();
+    resetVideoTranscodeTask(true);
+    recordIndexedFileInfo();
     m_isBuildingFrameIndex = true;
     setFrameIndexStatus(tr("正在建立帧索引"));
     updateFrameDisplays();
@@ -234,7 +253,9 @@ void MainWindow::playVideo()
         || m_isSequenceExporting
         || m_frameSequenceExportService->isRunning()
         || m_isCreatingSequenceVideo
-        || m_frameSequenceVideoService->isRunning()) {
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -247,7 +268,10 @@ void MainWindow::playVideo()
 
 void MainWindow::pauseVideo()
 {
-    if (!m_hasMedia || m_playbackState != QMediaPlayer::PlayingState) {
+    if (!m_hasMedia
+        || m_playbackState != QMediaPlayer::PlayingState
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -260,7 +284,9 @@ void MainWindow::pauseVideo()
 
 void MainWindow::stopVideo()
 {
-    if (!m_hasMedia) {
+    if (!m_hasMedia
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -320,7 +346,9 @@ void MainWindow::exportCurrentFrame()
         || m_isSequenceExporting
         || m_frameSequenceExportService->isRunning()
         || m_isCreatingSequenceVideo
-        || m_frameSequenceVideoService->isRunning()) {
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -451,7 +479,9 @@ void MainWindow::cancelFrameSequenceExport()
 void MainWindow::selectFrameSequenceVideoDirectory()
 {
     if (m_isCreatingSequenceVideo
-        || m_frameSequenceVideoService->isRunning()) {
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -479,7 +509,9 @@ void MainWindow::selectFrameSequenceVideoOutput()
 {
     if (m_selectedSequenceVideoDirectory.isEmpty()
         || m_isCreatingSequenceVideo
-        || m_frameSequenceVideoService->isRunning()) {
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -530,7 +562,9 @@ void MainWindow::createFrameSequenceVideo()
         || m_isSequenceExporting
         || m_frameSequenceExportService->isRunning()
         || m_isCreatingSequenceVideo
-        || m_frameSequenceVideoService->isRunning()) {
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -585,6 +619,189 @@ void MainWindow::cancelFrameSequenceVideo()
     m_frameSequenceVideoService->cancel();
 }
 
+void MainWindow::selectTranscodeOutput()
+{
+    if (!m_hasMediaInfo
+        || m_mediaInfo.filePath != m_currentVideoPath
+        || m_isExporting
+        || m_frameExportService->isRunning()
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
+        return;
+    }
+
+    const QString suffix = transcodeOutputSuffix();
+    const QString filter = suffix == QStringLiteral("mp4")
+        ? tr("MP4 视频 (*.mp4)")
+        : suffix == QStringLiteral("mkv")
+            ? tr("MKV 视频 (*.mkv)")
+            : tr("MOV 视频 (*.mov)");
+    QString outputPath = QFileDialog::getSaveFileName(
+        this,
+        tr("选择转码输出文件"),
+        m_selectedTranscodeOutputPath.isEmpty()
+            ? defaultTranscodeOutputPath()
+            : m_selectedTranscodeOutputPath,
+        filter,
+        nullptr,
+        QFileDialog::DontConfirmOverwrite);
+    if (outputPath.isEmpty()) {
+        return;
+    }
+
+    outputPath = transcodePathWithSuffix(outputPath, suffix);
+    const QFileInfo outputInfo(outputPath);
+    if (outputInfo.exists()) {
+        setVideoTranscodeStatus(tr("输出文件已经存在，请重新选择。"));
+        return;
+    }
+    const QFileInfo outputParentInfo(outputInfo.absolutePath());
+    if (!outputParentInfo.exists()
+        || !outputParentInfo.isDir()
+        || !outputParentInfo.isWritable()) {
+        setVideoTranscodeStatus(tr("输出父目录不存在或不可写。"));
+        return;
+    }
+    if (QString::compare(QDir::cleanPath(outputInfo.absoluteFilePath()),
+                         QDir::cleanPath(m_currentVideoPath),
+                         Qt::CaseInsensitive) == 0) {
+        setVideoTranscodeStatus(tr("输入视频和输出文件不能相同。"));
+        return;
+    }
+
+    m_selectedTranscodeOutputPath = outputInfo.absoluteFilePath();
+    const QString nativePath = QDir::toNativeSeparators(
+        m_selectedTranscodeOutputPath);
+    m_transcodeOutputEdit->setText(nativePath);
+    m_transcodeOutputEdit->setToolTip(nativePath);
+    m_transcodeResultEdit->clear();
+    m_transcodeResultEdit->setToolTip(QString());
+    setVideoTranscodeStatus(tr("已准备转码。"));
+    updateVideoTranscodeControls();
+}
+
+void MainWindow::startVideoTranscode()
+{
+    if (m_isExporting
+        || m_frameExportService->isRunning()
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
+        return;
+    }
+
+    setVideoTranscodeStatus(tr("正在检查输入视频和输出设置……"));
+    VideoTranscodeRequest request;
+    QString errorMessage;
+    if (!validateTranscodeRequest(&request, &errorMessage)) {
+        setVideoTranscodeStatus(errorMessage);
+        updateVideoTranscodeControls();
+        return;
+    }
+    if (hasTranscodeSourceFileChanged()) {
+        clearIndexedFileInfo();
+        setVideoTranscodeStatus(
+            tr("视频文件已发生变化，请重新打开后再转码"));
+        updateVideoTranscodeControls();
+        return;
+    }
+
+    if (isTranscodeUpscaling()) {
+        const QMessageBox::StandardButton answer = QMessageBox::question(
+            this,
+            tr("确认放大视频"),
+            tr("当前设置会放大视频分辨率。放大不会增加真实画面细节，"
+               "并可能降低清晰度，同时显著增加编码时间和文件大小。是否继续？"),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            setVideoTranscodeStatus(tr("已准备转码。"));
+            return;
+        }
+    }
+
+    resetFrameSeekRequest();
+    m_isSeeking = false;
+    if (m_playbackState == QMediaPlayer::PlayingState) {
+        m_playerController->pause();
+    }
+
+    m_activeTranscodeRequest = request;
+    m_isTranscoding = true;
+    m_isCancelingTranscode = false;
+    m_transcodeProcessedFrames = 0;
+    m_transcodeOutputTimeUs = 0;
+    m_transcodeTotalDurationUs = 0;
+    m_transcodeProgressBar->setValue(0);
+    m_transcodeFrameCountLabel->setText(tr("已处理：0帧"));
+    m_transcodeTimeLabel->setText(
+        tr("输出时间：00:00:00.000 / 00:00:00.000"));
+    m_transcodeResultEdit->clear();
+    m_transcodeResultEdit->setToolTip(QString());
+    setVideoTranscodeStatus(tr("正在检查输入视频和输出设置……"));
+    setStatusText(tr("视频转码期间已暂停播放，以减少性能占用。"));
+    updatePlaybackControls();
+    m_videoTranscodeService->transcode(request);
+}
+
+void MainWindow::cancelVideoTranscode()
+{
+    if (!m_isTranscoding
+        || m_isCancelingTranscode
+        || !m_videoTranscodeService->isRunning()) {
+        return;
+    }
+
+    m_isCancelingTranscode = true;
+    setVideoTranscodeStatus(tr("正在取消视频转码……"));
+    updatePlaybackControls();
+    m_videoTranscodeService->cancel();
+}
+
+void MainWindow::handleTranscodeFormatChanged()
+{
+    const QString suffix = transcodeOutputSuffix();
+    if (!m_selectedTranscodeOutputPath.isEmpty()) {
+        m_selectedTranscodeOutputPath = QFileInfo(
+            transcodePathWithSuffix(m_selectedTranscodeOutputPath, suffix))
+                                            .absoluteFilePath();
+    } else if (!m_currentVideoPath.isEmpty()) {
+        m_selectedTranscodeOutputPath = defaultTranscodeOutputPath();
+    }
+
+    const QString nativePath = QDir::toNativeSeparators(
+        m_selectedTranscodeOutputPath);
+    m_transcodeOutputEdit->setText(nativePath);
+    m_transcodeOutputEdit->setToolTip(nativePath);
+    m_transcodeResultEdit->clear();
+    m_transcodeResultEdit->setToolTip(QString());
+    updateVideoTranscodeControls();
+}
+
+void MainWindow::handleTranscodeResolutionChanged()
+{
+    updateEstimatedTranscodeSize();
+    updateVideoTranscodeControls();
+}
+
+void MainWindow::handleTranscodeFrameRateChanged()
+{
+    const bool keepsFrameRate = m_transcodeFrameRateCombo
+        && m_transcodeFrameRateCombo->currentData().toDouble() == 0.0;
+    m_transcodeFrameRateHintLabel->setText(
+        keepsFrameRate
+            ? tr("保持原始时间戳/VFR。")
+            : tr("将输出固定帧率视频，可能发生补帧或丢帧。"));
+    updateVideoTranscodeControls();
+}
+
 void MainWindow::handleMuteToggled(bool muted)
 {
     m_playerController->setMuted(muted);
@@ -607,7 +824,9 @@ void MainWindow::handleProgressPressed()
         && !m_isSequenceExporting
         && !m_frameSequenceExportService->isRunning()
         && !m_isCreatingSequenceVideo
-        && !m_frameSequenceVideoService->isRunning()) {
+        && !m_frameSequenceVideoService->isRunning()
+        && !m_isTranscoding
+        && !m_videoTranscodeService->isRunning()) {
         m_isSeeking = true;
     }
 }
@@ -636,7 +855,9 @@ void MainWindow::handleProgressReleased()
         || m_isSequenceExporting
         || m_frameSequenceExportService->isRunning()
         || m_isCreatingSequenceVideo
-        || m_frameSequenceVideoService->isRunning()) {
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -712,6 +933,10 @@ void MainWindow::handlePlaybackStateChanged(QMediaPlayer::PlaybackState state)
     if (m_isCreatingSequenceVideo
         || m_frameSequenceVideoService->isRunning()) {
         setStatusText(tr("图片序列生成视频期间已暂停播放，以减少性能占用。"));
+        return;
+    }
+    if (m_isTranscoding || m_videoTranscodeService->isRunning()) {
+        setStatusText(tr("视频转码期间已暂停播放，以减少性能占用。"));
         return;
     }
 
@@ -791,8 +1016,12 @@ void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
     } else if (m_isCreatingSequenceVideo
                || m_frameSequenceVideoService->isRunning()) {
         setStatusText(tr("图片序列生成视频期间已暂停播放，以减少性能占用。"));
+    } else if (m_isTranscoding
+               || m_videoTranscodeService->isRunning()) {
+        setStatusText(tr("视频转码期间已暂停播放，以减少性能占用。"));
     }
     completeMediaUiVerification();
+    completeVideoTranscodeUiVerification();
 }
 
 void MainWindow::handleBufferProgressChanged(float progress)
@@ -877,6 +1106,11 @@ void MainWindow::handleProbeSucceeded(const MediaInfo &mediaInfo)
     m_hasMediaInfo = true;
     updateMediaInfo(m_mediaInfo);
     setMediaInfoStatus(tr("媒体信息读取完成"));
+    updateTranscodeInputDisplay();
+    updateEstimatedTranscodeSize();
+    setVideoTranscodeStatus(tr("已准备转码。"));
+    updateVideoTranscodeControls();
+    completeVideoTranscodeUiVerification();
     completeMediaUiVerification();
 }
 
@@ -898,6 +1132,9 @@ void MainWindow::handleProbeFailed(const QString &videoPath, const QString &mess
     m_probeDiagnosticStartMs = -1;
     m_hasMediaInfo = false;
     setMediaInfoStatus(tr("媒体信息读取失败：%1").arg(message));
+    setVideoTranscodeStatus(tr("媒体信息读取失败，暂不能转码。"));
+    updateTranscodeInputDisplay();
+    updateVideoTranscodeControls();
     updateFrameDisplays();
 
 #ifndef NDEBUG
@@ -928,6 +1165,10 @@ void MainWindow::handleProbeCanceled(const QString &videoPath)
             .arg(videoPath, playbackDiagnosticTaskState()));
     m_probeDiagnosticStartMs = -1;
     setMediaInfoStatus(tr("媒体信息读取已取消"));
+    if (!m_currentVideoPath.isEmpty()) {
+        setVideoTranscodeStatus(tr("媒体信息读取已取消，暂不能转码。"));
+        updateVideoTranscodeControls();
+    }
 }
 
 void MainWindow::handleIndexStarted(const QString &videoPath)
@@ -1022,7 +1263,6 @@ void MainWindow::handleIndexFailed(const QString &videoPath,
     m_isBuildingFrameIndex = false;
     resetFrameSeekRequest();
     m_frameIndex = FrameIndex{};
-    clearIndexedFileInfo();
     resetFrameSequenceRange();
     setFrameIndexStatus(tr("帧索引建立失败：%1").arg(message));
     updateFrameDisplays();
@@ -1057,7 +1297,6 @@ void MainWindow::handleIndexCanceled(const QString &videoPath)
     m_isBuildingFrameIndex = false;
     resetFrameSeekRequest();
     m_frameIndex = FrameIndex{};
-    clearIndexedFileInfo();
     resetFrameSequenceRange();
     setFrameIndexStatus(tr("帧索引建立已取消"));
     updateFrameDisplays();
@@ -1417,6 +1656,123 @@ void MainWindow::handleVideoCreationCanceled(
     finishFrameSequenceVideoTask();
 }
 
+void MainWindow::handleTranscodeStarted(
+    const VideoTranscodeRequest &request,
+    qint64 totalDurationUs,
+    bool isUpscaling)
+{
+    if (m_isCancelingTranscode || !isCurrentTranscodeTask(request)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    m_transcodeTotalDurationUs = qMax<qint64>(0, totalDurationUs);
+    m_transcodeTimeLabel->setText(
+        tr("输出时间：%1 / %2")
+            .arg(formatDurationUs(0),
+                 formatDurationUs(m_transcodeTotalDurationUs)));
+    setVideoTranscodeStatus(
+        isUpscaling
+            ? tr("正在进行视频转码……当前任务包含分辨率放大。")
+            : tr("正在进行视频转码……"));
+}
+
+void MainWindow::handleTranscodeProgress(qint64 processedFrames,
+                                         qint64 outputTimeUs,
+                                         qint64 totalDurationUs)
+{
+    if (!m_isTranscoding
+        || m_isCancelingTranscode
+        || !m_videoTranscodeService->isRunning()
+        || totalDurationUs <= 0
+        || (m_transcodeTotalDurationUs > 0
+            && totalDurationUs != m_transcodeTotalDurationUs)) {
+        return;
+    }
+
+    const qint64 safeOutputTimeUs = qBound<qint64>(
+        0, outputTimeUs, totalDurationUs);
+    const qint64 safeProcessedFrames = qMax<qint64>(0, processedFrames);
+    const int percentage = static_cast<int>(qBound<long double>(
+        0.0L,
+        static_cast<long double>(safeOutputTimeUs) * 100.0L
+            / static_cast<long double>(totalDurationUs),
+        100.0L));
+
+    m_transcodeProcessedFrames = safeProcessedFrames;
+    m_transcodeOutputTimeUs = safeOutputTimeUs;
+    m_transcodeTotalDurationUs = totalDurationUs;
+    m_transcodeProgressBar->setValue(percentage);
+    m_transcodeFrameCountLabel->setText(
+        tr("已处理：%1帧").arg(safeProcessedFrames));
+    m_transcodeTimeLabel->setText(
+        tr("输出时间：%1 / %2")
+            .arg(formatDurationUs(safeOutputTimeUs),
+                 formatDurationUs(totalDurationUs)));
+}
+
+void MainWindow::handleTranscodeSucceeded(
+    const VideoTranscodeRequest &request,
+    const VideoTranscodeResult &result)
+{
+    if (m_isCancelingTranscode || !isCurrentTranscodeTask(request)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    const qint64 finalDurationUs = m_transcodeTotalDurationUs > 0
+        ? m_transcodeTotalDurationUs
+        : qMax<qint64>(0, result.inputDurationUs);
+    m_transcodeProcessedFrames = qMax<qint64>(0,
+                                               result.outputFrameCount);
+    m_transcodeOutputTimeUs = finalDurationUs;
+    m_transcodeTotalDurationUs = finalDurationUs;
+    m_transcodeProgressBar->setValue(100);
+    m_transcodeFrameCountLabel->setText(
+        tr("已处理：%1帧").arg(m_transcodeProcessedFrames));
+    m_transcodeTimeLabel->setText(
+        tr("输出时间：%1 / %1").arg(formatDurationUs(finalDurationUs)));
+    setVideoTranscodeStatus(tr("视频转码完成。"));
+    const QString nativeOutputPath = QDir::toNativeSeparators(
+        result.outputFilePath);
+    m_transcodeResultEdit->setText(nativeOutputPath);
+    m_transcodeResultEdit->setToolTip(nativeOutputPath);
+    setStatusText(tr("视频转码完成，播放保持暂停。"));
+    finishVideoTranscodeTask();
+}
+
+void MainWindow::handleTranscodeFailed(
+    const VideoTranscodeRequest &request,
+    const QString &message)
+{
+    if (!isCurrentTranscodeTask(request)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    setVideoTranscodeStatus(
+        tr("视频转码失败：%1").arg(conciseTranscodeError(message)));
+    m_transcodeResultEdit->clear();
+    m_transcodeResultEdit->setToolTip(QString());
+    setStatusText(tr("视频转码已结束，播放保持暂停。"));
+    finishVideoTranscodeTask();
+}
+
+void MainWindow::handleTranscodeCanceled(
+    const VideoTranscodeRequest &request)
+{
+    if (!m_isCancelingTranscode || !isCurrentTranscodeTask(request)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    setVideoTranscodeStatus(tr("视频转码已取消。"));
+    m_transcodeResultEdit->clear();
+    m_transcodeResultEdit->setToolTip(QString());
+    setStatusText(tr("视频转码已取消，播放保持暂停。"));
+    finishVideoTranscodeTask();
+}
+
 void MainWindow::handleFrameSeekTimeout()
 {
     if (!m_isFrameSeekPending) {
@@ -1540,6 +1896,51 @@ QString MainWindow::formatDurationUs(qint64 durationUs)
         .arg(milliseconds, 3, 10, QLatin1Char('0'));
 }
 
+QString MainWindow::transcodePathWithSuffix(const QString &outputPath,
+                                            const QString &suffix)
+{
+    const QFileInfo outputInfo(outputPath);
+    QString baseName = outputInfo.completeBaseName();
+    if (baseName.isEmpty()) {
+        baseName = QStringLiteral("output");
+    }
+    return QDir(outputInfo.absolutePath()).filePath(
+        QStringLiteral("%1.%2").arg(baseName, suffix.toLower()));
+}
+
+QString MainWindow::conciseTranscodeError(const QString &message)
+{
+    if (message.contains(QStringLiteral("HDR"), Qt::CaseInsensitive)) {
+        return tr("暂不支持HDR视频。");
+    }
+    if (message.contains(QStringLiteral("旋转"))) {
+        return tr("暂不支持该旋转信息。");
+    }
+    if (message.contains(QStringLiteral("没有有效视频流"))) {
+        return tr("输入视频没有有效视频流。");
+    }
+    if (message.contains(QStringLiteral("无法启动外部工具"))) {
+        return tr("FFmpeg或FFprobe启动失败。");
+    }
+    if (message.contains(QStringLiteral("输出"))
+        && message.contains(QStringLiteral("验证"))) {
+        return tr("输出验证失败。");
+    }
+
+    QString firstLine = message;
+    firstLine.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    firstLine = firstLine.section(QLatin1Char('\n'), 0, 0).trimmed();
+    if (firstLine.isEmpty()) {
+        return tr("视频编码失败。");
+    }
+    constexpr qsizetype kMaximumUiErrorLength = 180;
+    if (firstLine.size() > kMaximumUiErrorLength) {
+        firstLine = firstLine.first(kMaximumUiErrorLength)
+            + QStringLiteral("…");
+    }
+    return firstLine;
+}
+
 void MainWindow::setupUi()
 {
     setWindowTitle(tr("视频播放与转码工具 - VideoMagic"));
@@ -1580,7 +1981,7 @@ QFrame *MainWindow::createHeader(QWidget *parentWidget)
     auto *subtitleLabel = new QLabel(
         tr("本地视频播放 · 逐帧时间索引与定位"), headerFrame);
     subtitleLabel->setObjectName(QStringLiteral("subtitleLabel"));
-    auto *stageLabel = new QLabel(tr("阶段 5B"), headerFrame);
+    auto *stageLabel = new QLabel(tr("阶段 6B"), headerFrame);
     stageLabel->setObjectName(QStringLiteral("headerBadge"));
 
     titleLayout->addWidget(titleLabel);
@@ -1675,6 +2076,7 @@ QFrame *MainWindow::createInfoCard(QWidget *parentWidget)
 QFrame *MainWindow::createTranscodeCard(QWidget *parentWidget)
 {
     auto *card = new QFrame(parentWidget);
+    card->setObjectName(QStringLiteral("videoTranscodeCard"));
     card->setProperty("card", true);
     auto *cardLayout = new QVBoxLayout(card);
     auto *formLayout = new QFormLayout;
@@ -1683,27 +2085,148 @@ QFrame *MainWindow::createTranscodeCard(QWidget *parentWidget)
     cardLayout->addWidget(
         createCardHeader(tr("转码设置"),
                          QStringLiteral(":/icons/convert.svg"),
-                         tr("后续阶段"),
+                         tr("H.264 / AAC"),
                          card));
 
-    auto *formatCombo = new QComboBox(card);
-    formatCombo->addItem(QStringLiteral("MP4 (H.264)"));
-    formatCombo->setEnabled(false);
-    auto *fpsCombo = new QComboBox(card);
-    fpsCombo->addItems({tr("原始 FPS"), QStringLiteral("30"), QStringLiteral("60")});
-    fpsCombo->setEnabled(false);
-    auto *resolutionCombo = new QComboBox(card);
-    resolutionCombo->addItems({tr("原始分辨率"), QStringLiteral("1920×1080"), QStringLiteral("3840×2160")});
-    resolutionCombo->setEnabled(false);
-    formLayout->addRow(tr("输出格式"), formatCombo);
-    formLayout->addRow(tr("输出 FPS"), fpsCombo);
-    formLayout->addRow(tr("输出分辨率"), resolutionCombo);
+    m_transcodeInputEdit = new QLineEdit(card);
+    m_transcodeInputEdit->setObjectName(
+        QStringLiteral("transcodeInputEdit"));
+    m_transcodeInputEdit->setReadOnly(true);
+    m_transcodeInputEdit->setPlaceholderText(tr("请先打开一个视频"));
+    formLayout->addRow(tr("输入视频"), m_transcodeInputEdit);
 
-    auto *startButton = new QPushButton(tr("开始转码（后续阶段）"), card);
-    startButton->setProperty("primary", true);
-    startButton->setEnabled(false);
+    m_transcodeSourceInfoLabel = new QLabel(tr("尚无输入视频"), card);
+    m_transcodeSourceInfoLabel->setObjectName(
+        QStringLiteral("transcodeSourceInfoLabel"));
+    m_transcodeSourceInfoLabel->setProperty("role", QStringLiteral("muted"));
+    m_transcodeSourceInfoLabel->setWordWrap(true);
+
+    m_transcodeFormatCombo = new QComboBox(card);
+    m_transcodeFormatCombo->setObjectName(
+        QStringLiteral("transcodeFormatCombo"));
+    m_transcodeFormatCombo->addItem(QStringLiteral("MP4"),
+                                    QStringLiteral("mp4"));
+    m_transcodeFormatCombo->addItem(QStringLiteral("MKV"),
+                                    QStringLiteral("mkv"));
+    m_transcodeFormatCombo->addItem(QStringLiteral("MOV"),
+                                    QStringLiteral("mov"));
+    formLayout->addRow(tr("输出格式"), m_transcodeFormatCombo);
+
+    m_transcodeResolutionCombo = new QComboBox(card);
+    m_transcodeResolutionCombo->setObjectName(
+        QStringLiteral("transcodeResolutionCombo"));
+    m_transcodeResolutionCombo->addItem(tr("保持原分辨率"), QSize());
+    m_transcodeResolutionCombo->addItem(QStringLiteral("720P · 1280×720"),
+                                        QSize(1280, 720));
+    m_transcodeResolutionCombo->addItem(QStringLiteral("1080P · 1920×1080"),
+                                        QSize(1920, 1080));
+    m_transcodeResolutionCombo->addItem(QStringLiteral("2K · 2560×1440"),
+                                        QSize(2560, 1440));
+    m_transcodeResolutionCombo->addItem(QStringLiteral("4K · 3840×2160"),
+                                        QSize(3840, 2160));
+    formLayout->addRow(tr("目标分辨率"), m_transcodeResolutionCombo);
+
+    m_transcodeEstimatedSizeLabel = new QLabel(QStringLiteral("—"), card);
+    m_transcodeEstimatedSizeLabel->setObjectName(
+        QStringLiteral("transcodeEstimatedSizeLabel"));
+    formLayout->addRow(tr("预计输出尺寸"),
+                       m_transcodeEstimatedSizeLabel);
+
+    m_transcodeFrameRateCombo = new QComboBox(card);
+    m_transcodeFrameRateCombo->setObjectName(
+        QStringLiteral("transcodeFrameRateCombo"));
+    m_transcodeFrameRateCombo->addItem(tr("保持原帧率"), 0.0);
+    for (const double frameRate : {24.0, 25.0, 30.0, 50.0, 60.0}) {
+        m_transcodeFrameRateCombo->addItem(
+            tr("%1 FPS").arg(frameRate, 0, 'f', 0), frameRate);
+    }
+    m_transcodeFrameRateCombo->addItem(tr("自定义"), -1.0);
+    formLayout->addRow(tr("目标帧率"), m_transcodeFrameRateCombo);
+
+    m_transcodeCustomFpsSpin = new QDoubleSpinBox(card);
+    m_transcodeCustomFpsSpin->setObjectName(
+        QStringLiteral("transcodeCustomFpsSpin"));
+    m_transcodeCustomFpsSpin->setRange(1.0, 240.0);
+    m_transcodeCustomFpsSpin->setDecimals(3);
+    m_transcodeCustomFpsSpin->setSingleStep(0.001);
+    m_transcodeCustomFpsSpin->setValue(30.0);
+    m_transcodeCustomFpsSpin->setSuffix(tr(" FPS"));
+    formLayout->addRow(tr("自定义帧率"), m_transcodeCustomFpsSpin);
+
+    m_transcodeFrameRateHintLabel = new QLabel(
+        tr("保持原始时间戳/VFR。"), card);
+    m_transcodeFrameRateHintLabel->setObjectName(
+        QStringLiteral("transcodeFrameRateHintLabel"));
+    m_transcodeFrameRateHintLabel->setProperty(
+        "role", QStringLiteral("muted"));
+    m_transcodeFrameRateHintLabel->setWordWrap(true);
+
+    auto *outputLayout = new QHBoxLayout;
+    m_transcodeOutputEdit = new QLineEdit(card);
+    m_transcodeOutputEdit->setObjectName(
+        QStringLiteral("transcodeOutputEdit"));
+    m_transcodeOutputEdit->setReadOnly(true);
+    m_transcodeOutputEdit->setPlaceholderText(tr("请选择输出文件"));
+    m_selectTranscodeOutputButton = new QPushButton(tr("选择输出"), card);
+    m_selectTranscodeOutputButton->setObjectName(
+        QStringLiteral("selectTranscodeOutputButton"));
+    outputLayout->addWidget(m_transcodeOutputEdit, 1);
+    outputLayout->addWidget(m_selectTranscodeOutputButton);
+
+    auto *encodingLabel = new QLabel(
+        tr("H.264 / yuv420p / CRF 18 / preset medium\n"
+           "有音频时输出AAC 192 kbit/s；按比例缩放，不裁剪、不拉伸、不加黑边。"),
+        card);
+    encodingLabel->setObjectName(QStringLiteral("transcodeEncodingLabel"));
+    encodingLabel->setProperty("role", QStringLiteral("muted"));
+    encodingLabel->setWordWrap(true);
+
+    auto *buttonLayout = new QHBoxLayout;
+    m_startTranscodeButton = new QPushButton(tr("开始转码"), card);
+    m_startTranscodeButton->setObjectName(
+        QStringLiteral("startTranscodeButton"));
+    m_startTranscodeButton->setProperty("primary", true);
+    m_cancelTranscodeButton = new QPushButton(tr("取消转码"), card);
+    m_cancelTranscodeButton->setObjectName(
+        QStringLiteral("cancelTranscodeButton"));
+    buttonLayout->addWidget(m_startTranscodeButton);
+    buttonLayout->addWidget(m_cancelTranscodeButton);
+
+    m_transcodeProgressBar = new QProgressBar(card);
+    m_transcodeProgressBar->setObjectName(
+        QStringLiteral("transcodeProgressBar"));
+    m_transcodeProgressBar->setRange(0, 100);
+    m_transcodeProgressBar->setValue(0);
+    m_transcodeFrameCountLabel = new QLabel(tr("已处理：0帧"), card);
+    m_transcodeFrameCountLabel->setObjectName(
+        QStringLiteral("transcodeFrameCountLabel"));
+    m_transcodeTimeLabel = new QLabel(
+        tr("输出时间：00:00:00.000 / 00:00:00.000"), card);
+    m_transcodeTimeLabel->setObjectName(
+        QStringLiteral("transcodeTimeLabel"));
+    m_transcodeStatusLabel = new QLabel(
+        tr("请先打开视频并设置转码参数。"), card);
+    m_transcodeStatusLabel->setObjectName(
+        QStringLiteral("transcodeStatusLabel"));
+    m_transcodeStatusLabel->setProperty("role", QStringLiteral("muted"));
+    m_transcodeStatusLabel->setWordWrap(true);
+    m_transcodeResultEdit = new QLineEdit(card);
+    m_transcodeResultEdit->setObjectName(
+        QStringLiteral("transcodeResultEdit"));
+    m_transcodeResultEdit->setReadOnly(true);
+    m_transcodeResultEdit->setPlaceholderText(tr("成功输出路径"));
+
     cardLayout->addLayout(formLayout);
-    cardLayout->addWidget(startButton);
+    cardLayout->addWidget(m_transcodeSourceInfoLabel);
+    cardLayout->addWidget(m_transcodeFrameRateHintLabel);
+    cardLayout->addLayout(outputLayout);
+    cardLayout->addWidget(encodingLabel);
+    cardLayout->addLayout(buttonLayout);
+    cardLayout->addWidget(m_transcodeProgressBar);
+    cardLayout->addWidget(m_transcodeFrameCountLabel);
+    cardLayout->addWidget(m_transcodeTimeLabel);
+    cardLayout->addWidget(m_transcodeStatusLabel);
+    cardLayout->addWidget(m_transcodeResultEdit);
     return card;
 }
 
@@ -2340,6 +2863,54 @@ void MainWindow::setupFrameSequenceVideoUiVerification()
 #endif
 }
 
+void MainWindow::setupVideoTranscodeUiVerification()
+{
+#ifndef NDEBUG
+    const QStringList arguments = QCoreApplication::arguments();
+    const int verifyIndex = arguments.indexOf(
+        QStringLiteral("--verify-video-transcode-ui"));
+    if (verifyIndex < 0) {
+        return;
+    }
+
+    m_transcodeUiInitialStateValid = m_currentVideoPath.isEmpty()
+        && !m_startTranscodeButton->isEnabled()
+        && !m_cancelTranscodeButton->isEnabled();
+    if (verifyIndex + 1 >= arguments.size()) {
+        QTimer::singleShot(0, this, []() {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-video-transcode-ui "
+                           "<video path>\n";
+            errorOutput.flush();
+            QCoreApplication::exit(2);
+        });
+        return;
+    }
+
+    m_isTranscodeUiVerificationPending = true;
+    const QString videoPath = arguments.at(verifyIndex + 1);
+    QTimer::singleShot(0, this, [this, videoPath]() {
+        if (!loadVideoFile(videoPath)) {
+            m_isTranscodeUiVerificationPending = false;
+            QCoreApplication::exit(2);
+        }
+    });
+    QTimer::singleShot(30000, this, [this]() {
+        if (!m_isTranscodeUiVerificationPending) {
+            return;
+        }
+        m_isTranscodeUiVerificationPending = false;
+        m_mediaProbeService->cancel();
+        m_frameIndexService->cancel();
+        QTextStream errorOutput(stderr);
+        errorOutput << "VIDEO_TRANSCODE_UI_RESULT=failure\n"
+                    << "ERROR=Transcode UI verification timed out.\n";
+        errorOutput.flush();
+        QCoreApplication::exit(1);
+    });
+#endif
+}
+
 void MainWindow::connectUi()
 {
     connect(m_openButton, &QPushButton::clicked, this, &MainWindow::openVideo);
@@ -2374,6 +2945,22 @@ void MainWindow::connectUi()
             this, &MainWindow::createFrameSequenceVideo);
     connect(m_cancelSequenceVideoButton, &QPushButton::clicked,
             this, &MainWindow::cancelFrameSequenceVideo);
+    connect(m_selectTranscodeOutputButton, &QPushButton::clicked,
+            this, &MainWindow::selectTranscodeOutput);
+    connect(m_startTranscodeButton, &QPushButton::clicked,
+            this, &MainWindow::startVideoTranscode);
+    connect(m_cancelTranscodeButton, &QPushButton::clicked,
+            this, &MainWindow::cancelVideoTranscode);
+    connect(m_transcodeFormatCombo, &QComboBox::currentIndexChanged,
+            this, &MainWindow::handleTranscodeFormatChanged);
+    connect(m_transcodeResolutionCombo, &QComboBox::currentIndexChanged,
+            this, &MainWindow::handleTranscodeResolutionChanged);
+    connect(m_transcodeFrameRateCombo, &QComboBox::currentIndexChanged,
+            this, &MainWindow::handleTranscodeFrameRateChanged);
+    connect(m_transcodeCustomFpsSpin,
+            &QDoubleSpinBox::valueChanged,
+            this,
+            [this]() { updateVideoTranscodeControls(); });
     connect(m_sequenceStartEdit, &QLineEdit::textChanged,
             this, [this]() { updateFrameSequenceExportControls(); });
     connect(m_sequenceEndEdit, &QLineEdit::textChanged,
@@ -2494,6 +3081,30 @@ void MainWindow::connectFrameSequenceVideoService()
             &MainWindow::handleVideoCreationCanceled);
 }
 
+void MainWindow::connectVideoTranscodeService()
+{
+    connect(m_videoTranscodeService,
+            &VideoTranscodeService::transcodeStarted,
+            this,
+            &MainWindow::handleTranscodeStarted);
+    connect(m_videoTranscodeService,
+            &VideoTranscodeService::transcodeProgress,
+            this,
+            &MainWindow::handleTranscodeProgress);
+    connect(m_videoTranscodeService,
+            &VideoTranscodeService::transcodeSucceeded,
+            this,
+            &MainWindow::handleTranscodeSucceeded);
+    connect(m_videoTranscodeService,
+            &VideoTranscodeService::transcodeFailed,
+            this,
+            &MainWindow::handleTranscodeFailed);
+    connect(m_videoTranscodeService,
+            &VideoTranscodeService::transcodeCanceled,
+            this,
+            &MainWindow::handleTranscodeCanceled);
+}
+
 void MainWindow::resetPlaybackInfo()
 {
     resetFrameSeekRequest();
@@ -2583,6 +3194,43 @@ void MainWindow::resetFrameSequenceVideoTask(bool clearSelection)
     updatePlaybackControls();
 }
 
+void MainWindow::resetVideoTranscodeTask(bool resetParameters)
+{
+    clearActiveVideoTranscodeTask();
+    m_transcodeProgressBar->setValue(0);
+    m_transcodeFrameCountLabel->setText(tr("已处理：0帧"));
+    m_transcodeTimeLabel->setText(
+        tr("输出时间：00:00:00.000 / 00:00:00.000"));
+    m_transcodeResultEdit->clear();
+    m_transcodeResultEdit->setToolTip(QString());
+
+    if (resetParameters) {
+        const QSignalBlocker formatBlocker(m_transcodeFormatCombo);
+        const QSignalBlocker resolutionBlocker(m_transcodeResolutionCombo);
+        const QSignalBlocker frameRateBlocker(m_transcodeFrameRateCombo);
+        m_transcodeFormatCombo->setCurrentIndex(0);
+        m_transcodeResolutionCombo->setCurrentIndex(0);
+        m_transcodeFrameRateCombo->setCurrentIndex(0);
+        m_transcodeCustomFpsSpin->setValue(30.0);
+        m_selectedTranscodeOutputPath = m_currentVideoPath.isEmpty()
+            ? QString()
+            : defaultTranscodeOutputPath();
+    }
+
+    const QString nativeOutputPath = QDir::toNativeSeparators(
+        m_selectedTranscodeOutputPath);
+    m_transcodeOutputEdit->setText(nativeOutputPath);
+    m_transcodeOutputEdit->setToolTip(nativeOutputPath);
+    updateTranscodeInputDisplay();
+    updateEstimatedTranscodeSize();
+    handleTranscodeFrameRateChanged();
+    setVideoTranscodeStatus(
+        m_currentVideoPath.isEmpty()
+            ? tr("请先打开视频并设置转码参数。")
+            : tr("正在读取视频信息……"));
+    updatePlaybackControls();
+}
+
 void MainWindow::resetFrameSequenceRange()
 {
     m_sequenceStartEdit->clear();
@@ -2624,10 +3272,37 @@ void MainWindow::clearActiveFrameSequenceVideoTask()
     m_isCancelingSequenceVideo = false;
 }
 
+void MainWindow::clearActiveVideoTranscodeTask()
+{
+    m_activeTranscodeRequest = VideoTranscodeRequest{};
+    m_transcodeProcessedFrames = 0;
+    m_transcodeOutputTimeUs = 0;
+    m_transcodeTotalDurationUs = 0;
+    m_isTranscoding = false;
+    m_isCancelingTranscode = false;
+}
+
+bool MainWindow::hasTranscodeSourceFileChanged() const
+{
+    if (!m_hasIndexedFileInfo || m_currentVideoPath.isEmpty()) {
+        return true;
+    }
+
+    const QFileInfo videoFile(m_currentVideoPath);
+    const QDateTime lastModified = videoFile.lastModified();
+    return !videoFile.exists()
+        || !videoFile.isFile()
+        || !videoFile.isReadable()
+        || !lastModified.isValid()
+        || videoFile.size() != m_indexedFileSize
+        || lastModified.toMSecsSinceEpoch()
+            != m_indexedFileLastModifiedMs;
+}
+
 void MainWindow::recordIndexedFileInfo()
 {
     clearIndexedFileInfo();
-    const QFileInfo videoFile(m_frameIndex.filePath);
+    const QFileInfo videoFile(m_currentVideoPath);
     const QDateTime lastModified = videoFile.lastModified();
     if (!videoFile.exists()
         || !videoFile.isFile()
@@ -2776,7 +3451,9 @@ void MainWindow::seekToUiFrame(qint64 uiFrameNumber)
         || m_isSequenceExporting
         || m_frameSequenceExportService->isRunning()
         || m_isCreatingSequenceVideo
-        || m_frameSequenceVideoService->isRunning()) {
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -2805,7 +3482,9 @@ void MainWindow::performFrameSeek(qint64 uiFrameNumber)
         || m_isSequenceExporting
         || m_frameSequenceExportService->isRunning()
         || m_isCreatingSequenceVideo
-        || m_frameSequenceVideoService->isRunning()) {
+        || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()) {
         return;
     }
 
@@ -2857,7 +3536,9 @@ void MainWindow::finishFrameSeekRequest()
         && !m_isSequenceExporting
         && !m_frameSequenceExportService->isRunning()
         && !m_isCreatingSequenceVideo
-        && !m_frameSequenceVideoService->isRunning()) {
+        && !m_frameSequenceVideoService->isRunning()
+        && !m_isTranscoding
+        && !m_videoTranscodeService->isRunning()) {
         performFrameSeek(queuedUiFrameNumber);
         return;
     }
@@ -2909,7 +3590,9 @@ void MainWindow::updateFrameControls()
         && !m_isSequenceExporting
         && !m_frameSequenceExportService->isRunning()
         && !m_isCreatingSequenceVideo
-        && !m_frameSequenceVideoService->isRunning();
+        && !m_frameSequenceVideoService->isRunning()
+        && !m_isTranscoding
+        && !m_videoTranscodeService->isRunning();
     const qint64 internalFrameIndex = canSeekByFrame
         ? frameSeekReferenceInternalIndex()
         : -1;
@@ -2954,7 +3637,9 @@ void MainWindow::updateExportControls()
         && !m_isSequenceExporting
         && !m_frameSequenceExportService->isRunning()
         && !m_isCreatingSequenceVideo
-        && !m_frameSequenceVideoService->isRunning();
+        && !m_frameSequenceVideoService->isRunning()
+        && !m_isTranscoding
+        && !m_videoTranscodeService->isRunning();
     m_exportFrameButton->setEnabled(canExport);
     m_cancelExportButton->setEnabled(
         m_isExporting
@@ -2976,7 +3661,9 @@ void MainWindow::updateFrameSequenceExportControls()
         && !m_isSequenceExporting
         && !m_frameSequenceExportService->isRunning()
         && !m_isCreatingSequenceVideo
-        && !m_frameSequenceVideoService->isRunning();
+        && !m_frameSequenceVideoService->isRunning()
+        && !m_isTranscoding
+        && !m_videoTranscodeService->isRunning();
     const bool canPrepare = hasIndex && noExportTask;
 
     qint64 startUiFrame = 0;
@@ -3007,16 +3694,21 @@ void MainWindow::updateFrameSequenceVideoControls()
 {
     const bool isVideoTaskActive = m_isCreatingSequenceVideo
         || m_frameSequenceVideoService->isRunning();
+    const bool isTranscodeTaskActive = m_isTranscoding
+        || m_videoTranscodeService->isRunning();
     const bool isOtherExportActive = m_isExporting
         || m_frameExportService->isRunning()
         || m_isSequenceExporting
-        || m_frameSequenceExportService->isRunning();
+        || m_frameSequenceExportService->isRunning()
+        || isTranscodeTaskActive;
     const bool hasSelection = !m_selectedSequenceVideoDirectory.isEmpty()
         && !m_selectedSequenceVideoOutputPath.isEmpty();
 
-    m_selectSequenceVideoDirectoryButton->setEnabled(!isVideoTaskActive);
+    m_selectSequenceVideoDirectoryButton->setEnabled(
+        !isVideoTaskActive && !isTranscodeTaskActive);
     m_selectSequenceVideoOutputButton->setEnabled(
         !isVideoTaskActive
+        && !isTranscodeTaskActive
         && !m_selectedSequenceVideoDirectory.isEmpty());
     m_createSequenceVideoButton->setEnabled(
         hasSelection
@@ -3025,6 +3717,282 @@ void MainWindow::updateFrameSequenceVideoControls()
     m_cancelSequenceVideoButton->setEnabled(
         m_isCreatingSequenceVideo
         && !m_isCancelingSequenceVideo);
+    updateVideoTranscodeControls();
+}
+
+void MainWindow::updateVideoTranscodeControls()
+{
+    const bool isTranscodeTaskActive = m_isTranscoding
+        || m_videoTranscodeService->isRunning();
+    const bool isOtherHeavyTaskActive = m_isExporting
+        || m_frameExportService->isRunning()
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning();
+    const bool hasValidInput = m_hasMedia
+        && m_hasMediaInfo
+        && m_mediaInfo.filePath == m_currentVideoPath
+        && m_mediaInfo.width > 0
+        && m_mediaInfo.height > 0
+        && m_mediaInfo.durationMs > 0
+        && m_hasIndexedFileInfo;
+    const bool canConfigure = hasValidInput
+        && !isTranscodeTaskActive
+        && !isOtherHeavyTaskActive;
+    const bool usesCustomFrameRate =
+        m_transcodeFrameRateCombo->currentData().toDouble() < 0.0;
+    const bool hasOutputPath = !m_selectedTranscodeOutputPath.isEmpty();
+    const bool hasCommittedResult = !m_transcodeResultEdit->text().isEmpty();
+
+    m_transcodeFormatCombo->setEnabled(canConfigure);
+    m_transcodeResolutionCombo->setEnabled(canConfigure);
+    m_transcodeFrameRateCombo->setEnabled(canConfigure);
+    m_transcodeCustomFpsSpin->setEnabled(
+        canConfigure && usesCustomFrameRate);
+    m_selectTranscodeOutputButton->setEnabled(canConfigure);
+    m_startTranscodeButton->setEnabled(
+        canConfigure && hasOutputPath && !hasCommittedResult);
+    m_cancelTranscodeButton->setEnabled(
+        m_isTranscoding
+        && !m_isCancelingTranscode);
+}
+
+void MainWindow::updateTranscodeInputDisplay()
+{
+    const QString nativePath = QDir::toNativeSeparators(m_currentVideoPath);
+    m_transcodeInputEdit->setText(nativePath);
+    m_transcodeInputEdit->setToolTip(nativePath);
+    if (!m_hasMediaInfo
+        || m_mediaInfo.filePath != m_currentVideoPath
+        || m_mediaInfo.width <= 0
+        || m_mediaInfo.height <= 0) {
+        m_transcodeSourceInfoLabel->setText(
+            m_currentVideoPath.isEmpty()
+                ? tr("尚无输入视频")
+                : tr("正在读取原始分辨率和帧率……"));
+        return;
+    }
+
+    QString frameRateText = m_mediaInfo.averageFps > 0.0
+        ? tr("平均 %1 FPS").arg(m_mediaInfo.averageFps, 0, 'f', 3)
+        : tr("帧率未知");
+    if (m_mediaInfo.averageFps > 0.0
+        && m_mediaInfo.referenceFps > 0.0
+        && std::abs(m_mediaInfo.averageFps
+                    - m_mediaInfo.referenceFps) > 0.01) {
+        frameRateText += tr(" · 可能为VFR");
+    }
+    m_transcodeSourceInfoLabel->setText(
+        tr("原始：%1×%2 · %3")
+            .arg(m_mediaInfo.width)
+            .arg(m_mediaInfo.height)
+            .arg(frameRateText));
+}
+
+void MainWindow::updateEstimatedTranscodeSize()
+{
+    if (!m_hasMediaInfo
+        || m_mediaInfo.filePath != m_currentVideoPath
+        || m_mediaInfo.width <= 0
+        || m_mediaInfo.height <= 0) {
+        m_transcodeEstimatedSizeLabel->setText(QStringLiteral("—"));
+        return;
+    }
+
+    const QSize estimatedSize = estimatedTranscodeSize(
+        QSize(m_mediaInfo.width, m_mediaInfo.height),
+        transcodeResolutionBoundary());
+    m_transcodeEstimatedSizeLabel->setText(
+        estimatedSize.isValid()
+            ? tr("%1×%2（预计）")
+                  .arg(estimatedSize.width())
+                  .arg(estimatedSize.height())
+            : tr("无法估算"));
+}
+
+QString MainWindow::transcodeOutputSuffix() const
+{
+    const QString suffix = m_transcodeFormatCombo->currentData().toString()
+                               .toLower();
+    return suffix == QStringLiteral("mkv")
+            || suffix == QStringLiteral("mov")
+        ? suffix
+        : QStringLiteral("mp4");
+}
+
+QString MainWindow::defaultTranscodeOutputPath() const
+{
+    if (m_currentVideoPath.isEmpty()) {
+        return QString();
+    }
+    const QFileInfo inputInfo(m_currentVideoPath);
+    QString baseName = inputInfo.completeBaseName();
+    if (baseName.isEmpty()) {
+        baseName = tr("视频");
+    }
+    return QDir(inputInfo.absolutePath()).filePath(
+        QStringLiteral("%1_transcoded.%2")
+            .arg(baseName, transcodeOutputSuffix()));
+}
+
+QSize MainWindow::transcodeResolutionBoundary() const
+{
+    return m_transcodeResolutionCombo->currentData().toSize();
+}
+
+QSize MainWindow::estimatedTranscodeSize(const QSize &sourceSize,
+                                         const QSize &boundary) const
+{
+    if (sourceSize.width() <= 0 || sourceSize.height() <= 0) {
+        return {};
+    }
+    if (!boundary.isValid()) {
+        return sourceSize;
+    }
+
+    const double scaleFactor = std::min(
+        static_cast<double>(boundary.width()) / sourceSize.width(),
+        static_cast<double>(boundary.height()) / sourceSize.height());
+    if (!std::isfinite(scaleFactor) || scaleFactor <= 0.0) {
+        return {};
+    }
+
+    const auto evenDimension = [](double scaledValue, int maximum) {
+        int value = qBound(1, qRound(scaledValue), maximum);
+        if (value % 2 != 0) {
+            value += value < maximum ? 1 : -1;
+        }
+        return value >= 2 ? value : 0;
+    };
+    const int width = evenDimension(sourceSize.width() * scaleFactor,
+                                    boundary.width());
+    const int height = evenDimension(sourceSize.height() * scaleFactor,
+                                     boundary.height());
+    return width > 0 && height > 0 ? QSize(width, height) : QSize();
+}
+
+double MainWindow::selectedTranscodeFrameRate() const
+{
+    const double preset = m_transcodeFrameRateCombo->currentData()
+                              .toDouble();
+    return preset < 0.0 ? m_transcodeCustomFpsSpin->value() : preset;
+}
+
+bool MainWindow::isTranscodeUpscaling() const
+{
+    if (!m_hasMediaInfo) {
+        return false;
+    }
+    const QSize estimatedSize = estimatedTranscodeSize(
+        QSize(m_mediaInfo.width, m_mediaInfo.height),
+        transcodeResolutionBoundary());
+    return estimatedSize.width() > m_mediaInfo.width
+        || estimatedSize.height() > m_mediaInfo.height;
+}
+
+bool MainWindow::validateTranscodeRequest(
+    VideoTranscodeRequest *request,
+    QString *errorMessage) const
+{
+    if (!m_hasMedia
+        || !m_hasMediaInfo
+        || m_mediaInfo.filePath != m_currentVideoPath
+        || m_mediaInfo.width <= 0
+        || m_mediaInfo.height <= 0
+        || m_mediaInfo.durationMs <= 0) {
+        *errorMessage = tr("请先打开一个有效视频并等待媒体信息读取完成。");
+        return false;
+    }
+    const QFileInfo inputInfo(m_currentVideoPath);
+    if (!inputInfo.exists() || !inputInfo.isFile() || !inputInfo.isReadable()) {
+        *errorMessage = tr("未找到输入视频。");
+        return false;
+    }
+    if (m_selectedTranscodeOutputPath.isEmpty()) {
+        *errorMessage = tr("请选择输出文件。");
+        return false;
+    }
+
+    const QFileInfo outputInfo(m_selectedTranscodeOutputPath);
+    if (outputInfo.suffix().compare(transcodeOutputSuffix(),
+                                    Qt::CaseInsensitive) != 0) {
+        *errorMessage = tr("输出格式与文件后缀不一致。");
+        return false;
+    }
+    if (QString::compare(QDir::cleanPath(inputInfo.absoluteFilePath()),
+                         QDir::cleanPath(outputInfo.absoluteFilePath()),
+                         Qt::CaseInsensitive) == 0) {
+        *errorMessage = tr("输入视频和输出文件不能相同。");
+        return false;
+    }
+    if (outputInfo.exists()) {
+        *errorMessage = tr("输出文件已经存在，请重新选择。");
+        return false;
+    }
+    const QFileInfo outputParentInfo(outputInfo.absolutePath());
+    if (!outputParentInfo.exists()
+        || !outputParentInfo.isDir()
+        || !outputParentInfo.isWritable()) {
+        *errorMessage = tr("输出父目录不存在或不可写。");
+        return false;
+    }
+
+    const QSize boundary = transcodeResolutionBoundary();
+    const double frameRate = selectedTranscodeFrameRate();
+    if ((!boundary.isEmpty()
+         && (!boundary.isValid()
+             || boundary.width() > 3840
+             || boundary.height() > 2160
+             || boundary.width() % 2 != 0
+             || boundary.height() % 2 != 0))
+        || !std::isfinite(frameRate)
+        || frameRate < 0.0
+        || frameRate > 240.0) {
+        *errorMessage = tr("目标分辨率或目标帧率无效。");
+        return false;
+    }
+
+    request->inputFilePath = inputInfo.absoluteFilePath();
+    request->outputFilePath = outputInfo.absoluteFilePath();
+    request->targetWidth = boundary.isValid() ? boundary.width() : 0;
+    request->targetHeight = boundary.isValid() ? boundary.height() : 0;
+    request->targetFrameRate = frameRate;
+    errorMessage->clear();
+    return true;
+}
+
+bool MainWindow::isCurrentTranscodeTask(
+    const VideoTranscodeRequest &request) const
+{
+    const bool inputMatches = QString::compare(
+        QDir::cleanPath(request.inputFilePath),
+        QDir::cleanPath(m_activeTranscodeRequest.inputFilePath),
+        Qt::CaseInsensitive) == 0;
+    const bool outputMatches = QString::compare(
+        QDir::cleanPath(request.outputFilePath),
+        QDir::cleanPath(m_activeTranscodeRequest.outputFilePath),
+        Qt::CaseInsensitive) == 0;
+    return m_isTranscoding
+        && !m_activeTranscodeRequest.inputFilePath.isEmpty()
+        && !m_activeTranscodeRequest.outputFilePath.isEmpty()
+        && inputMatches
+        && outputMatches
+        && request.targetWidth == m_activeTranscodeRequest.targetWidth
+        && request.targetHeight == m_activeTranscodeRequest.targetHeight
+        && std::abs(request.targetFrameRate
+                    - m_activeTranscodeRequest.targetFrameRate) < 0.000001;
+}
+
+void MainWindow::finishVideoTranscodeTask()
+{
+    clearActiveVideoTranscodeTask();
+    updatePlaybackControls();
+}
+
+void MainWindow::setVideoTranscodeStatus(const QString &statusText)
+{
+    m_transcodeStatusLabel->setText(statusText);
 }
 
 QString MainWindow::frameSequenceDirectoryName(qint64 startUiFrame,
@@ -3103,6 +4071,8 @@ void MainWindow::startFrameSequenceExport(qint64 startUiFrame,
         || m_frameSequenceExportService->isRunning()
         || m_isCreatingSequenceVideo
         || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding
+        || m_videoTranscodeService->isRunning()
         || !isValidUiFrameNumber(startUiFrame, m_frameIndex)
         || !isValidUiFrameNumber(endUiFrame, m_frameIndex)
         || toInternalFrameIndex(startUiFrame)
@@ -3864,31 +4834,283 @@ void MainWindow::completeMediaUiVerification()
 #endif
 }
 
+void MainWindow::completeVideoTranscodeUiVerification()
+{
+#ifndef NDEBUG
+    if (!m_isTranscodeUiVerificationPending
+        || !m_hasMediaInfo
+        || !m_hasMedia
+        || m_mediaInfo.filePath != m_currentVideoPath) {
+        return;
+    }
+
+    resize(minimumSize());
+    QApplication::processEvents();
+    auto *card = findChild<QFrame *>(QStringLiteral("videoTranscodeCard"));
+    const QString expectedDefaultOutput = QFileInfo(
+        defaultTranscodeOutputPath()).absoluteFilePath();
+    const bool defaultStateValid = m_transcodeUiInitialStateValid
+        && card
+        && m_transcodeFormatCombo->currentIndex() == 0
+        && m_transcodeResolutionCombo->currentIndex() == 0
+        && m_transcodeFrameRateCombo->currentIndex() == 0
+        && !m_transcodeCustomFpsSpin->isEnabled()
+        && m_selectedTranscodeOutputPath == expectedDefaultOutput
+        && m_transcodeInputEdit->text()
+            == QDir::toNativeSeparators(m_currentVideoPath)
+        && m_startTranscodeButton->isEnabled()
+        && !m_cancelTranscodeButton->isEnabled();
+    const qint64 recordedSourceSize = m_indexedFileSize;
+    const bool sourceInitiallyUnchanged = !hasTranscodeSourceFileChanged();
+    ++m_indexedFileSize;
+    const bool simulatedSourceChangeDetected = hasTranscodeSourceFileChanged();
+    m_indexedFileSize = recordedSourceSize;
+    const bool sourceChangeCheckValid = sourceInitiallyUnchanged
+        && simulatedSourceChangeDetected;
+
+    const bool presetMappingValid = m_transcodeResolutionCombo->count() == 5
+        && !m_transcodeResolutionCombo->itemData(0).toSize().isValid()
+        && m_transcodeResolutionCombo->itemData(1).toSize()
+            == QSize(1280, 720)
+        && m_transcodeResolutionCombo->itemData(2).toSize()
+            == QSize(1920, 1080)
+        && m_transcodeResolutionCombo->itemData(3).toSize()
+            == QSize(2560, 1440)
+        && m_transcodeResolutionCombo->itemData(4).toSize()
+            == QSize(3840, 2160);
+    const QSize fourByThree = estimatedTranscodeSize(
+        QSize(640, 480), QSize(1920, 1080));
+    const QSize portrait = estimatedTranscodeSize(
+        QSize(720, 1280), QSize(1920, 1080));
+    const bool estimatedSizeValid = fourByThree == QSize(1440, 1080)
+        && portrait.isValid()
+        && portrait.width() <= 1920
+        && portrait.height() <= 1080
+        && portrait.width() % 2 == 0
+        && portrait.height() % 2 == 0;
+
+    m_transcodeFormatCombo->setCurrentIndex(1);
+    const bool mkvSuffixValid = QFileInfo(
+        m_selectedTranscodeOutputPath).suffix()
+                                    .compare(QStringLiteral("mkv"),
+                                             Qt::CaseInsensitive) == 0
+        && !m_selectedTranscodeOutputPath.endsWith(
+            QStringLiteral(".mp4.mkv"), Qt::CaseInsensitive);
+    m_transcodeFormatCombo->setCurrentIndex(2);
+    const bool movSuffixValid = QFileInfo(
+        m_selectedTranscodeOutputPath).suffix()
+                                    .compare(QStringLiteral("mov"),
+                                             Qt::CaseInsensitive) == 0;
+    m_transcodeFormatCombo->setCurrentIndex(0);
+    const bool mp4SuffixValid = QFileInfo(
+        m_selectedTranscodeOutputPath).suffix()
+                                    .compare(QStringLiteral("mp4"),
+                                             Qt::CaseInsensitive) == 0;
+    const bool formatSuffixValid = mkvSuffixValid
+        && movSuffixValid
+        && mp4SuffixValid;
+
+    m_transcodeFrameRateCombo->setCurrentIndex(
+        m_transcodeFrameRateCombo->count() - 1);
+    m_transcodeCustomFpsSpin->setValue(29.970);
+    updateVideoTranscodeControls();
+    const bool customFrameRateValid = m_transcodeCustomFpsSpin->isEnabled()
+        && m_transcodeCustomFpsSpin->minimum() == 1.0
+        && m_transcodeCustomFpsSpin->maximum() == 240.0
+        && m_transcodeCustomFpsSpin->decimals() == 3
+        && std::abs(selectedTranscodeFrameRate() - 29.970) < 0.000001;
+    m_transcodeFrameRateCombo->setCurrentIndex(0);
+    const bool keepsFrameRateValid = selectedTranscodeFrameRate() == 0.0
+        && m_transcodeFrameRateHintLabel->text().contains(
+            QStringLiteral("VFR"));
+    const QSize upscaleSize = estimatedTranscodeSize(
+        QSize(640, 360), QSize(1920, 1080));
+    const bool upscaleDetectionValid = upscaleSize == QSize(1920, 1080);
+
+    const int volumeBeforeLock = m_volumeSlider->value();
+    const bool mutedBeforeLock = m_muteButton->isChecked();
+    VideoTranscodeRequest taskRequest;
+    taskRequest.inputFilePath = QFileInfo(m_currentVideoPath)
+                                    .absoluteFilePath();
+    taskRequest.outputFilePath = QFileInfo(m_selectedTranscodeOutputPath)
+                                     .absoluteFilePath();
+    m_activeTranscodeRequest = taskRequest;
+    m_isTranscoding = true;
+    m_isCancelingTranscode = false;
+    updatePlaybackControls();
+    const bool taskLockValid = !m_openButton->isEnabled()
+        && !m_playButton->isEnabled()
+        && !m_pauseButton->isEnabled()
+        && !m_stopButton->isEnabled()
+        && !m_progressSlider->isEnabled()
+        && !m_previousFrameButton->isEnabled()
+        && !m_nextFrameButton->isEnabled()
+        && !m_seekFrameButton->isEnabled()
+        && !m_exportFrameButton->isEnabled()
+        && !m_exportRangeButton->isEnabled()
+        && !m_exportAllButton->isEnabled()
+        && !m_createSequenceVideoButton->isEnabled()
+        && !m_transcodeFormatCombo->isEnabled()
+        && !m_transcodeResolutionCombo->isEnabled()
+        && !m_transcodeFrameRateCombo->isEnabled()
+        && !m_selectTranscodeOutputButton->isEnabled()
+        && !m_startTranscodeButton->isEnabled()
+        && m_cancelTranscodeButton->isEnabled()
+        && m_volumeSlider->value() == volumeBeforeLock
+        && m_muteButton->isChecked() == mutedBeforeLock;
+
+    VideoTranscodeResult result;
+    result.outputFilePath = taskRequest.outputFilePath;
+    result.inputDurationUs = m_mediaInfo.durationMs * 1000;
+    result.outputFrameCount = 250;
+    handleTranscodeSucceeded(taskRequest, result);
+    const bool successRestoreValid = !m_isTranscoding
+        && m_transcodeFormatCombo->isEnabled()
+        && !m_cancelTranscodeButton->isEnabled()
+        && m_transcodeProgressBar->value() == 100
+        && m_transcodeResultEdit->text()
+            == QDir::toNativeSeparators(result.outputFilePath);
+
+    m_transcodeResultEdit->clear();
+    m_activeTranscodeRequest = taskRequest;
+    m_isTranscoding = true;
+    updatePlaybackControls();
+    handleTranscodeFailed(taskRequest, tr("验证失败"));
+    const bool failureRestoreValid = !m_isTranscoding
+        && m_transcodeFormatCombo->isEnabled()
+        && !m_cancelTranscodeButton->isEnabled()
+        && m_transcodeResultEdit->text().isEmpty();
+
+    m_activeTranscodeRequest = taskRequest;
+    m_isTranscoding = true;
+    m_isCancelingTranscode = true;
+    updatePlaybackControls();
+    handleTranscodeCanceled(taskRequest);
+    const bool cancelRestoreValid = !m_isTranscoding
+        && m_transcodeFormatCombo->isEnabled()
+        && !m_cancelTranscodeButton->isEnabled()
+        && m_transcodeResultEdit->text().isEmpty();
+
+    m_isExporting = true;
+    updatePlaybackControls();
+    const bool singleExportLockValid = !m_startTranscodeButton->isEnabled();
+    m_isExporting = false;
+    m_isSequenceExporting = true;
+    updatePlaybackControls();
+    const bool sequenceExportLockValid = !m_startTranscodeButton->isEnabled();
+    m_isSequenceExporting = false;
+    m_isCreatingSequenceVideo = true;
+    updatePlaybackControls();
+    const bool sequenceVideoLockValid = !m_startTranscodeButton->isEnabled();
+    m_isCreatingSequenceVideo = false;
+    updatePlaybackControls();
+    const bool mutualExclusionValid = singleExportLockValid
+        && sequenceExportLockValid
+        && sequenceVideoLockValid;
+
+    const QString longChinesePath = QStringLiteral(
+        "E:/中文测试目录/一个用于验证右侧滚动布局不会被超长路径撑开的目录/"
+        "这是一个非常长的中文视频文件名_transcoded.mp4");
+    m_transcodeResultEdit->setText(longChinesePath);
+    m_transcodeResultEdit->setToolTip(longChinesePath);
+    QApplication::processEvents();
+    auto *sideScrollArea = findChild<QScrollArea *>(
+        QStringLiteral("sideScrollArea"));
+    const bool longPathAndScrollValid = sideScrollArea
+        && sideScrollArea->horizontalScrollBarPolicy()
+            == Qt::ScrollBarAlwaysOff
+        && sideScrollArea->verticalScrollBarPolicy()
+            == Qt::ScrollBarAsNeeded
+        && sideScrollArea->verticalScrollBar()->maximum() > 0
+        && m_transcodeResultEdit->toolTip() == longChinesePath;
+
+    const bool verificationPassed = defaultStateValid
+        && sourceChangeCheckValid
+        && presetMappingValid
+        && estimatedSizeValid
+        && formatSuffixValid
+        && customFrameRateValid
+        && keepsFrameRateValid
+        && upscaleDetectionValid
+        && taskLockValid
+        && successRestoreValid
+        && failureRestoreValid
+        && cancelRestoreValid
+        && mutualExclusionValid
+        && longPathAndScrollValid
+        && isVisible()
+        && winId() != 0;
+
+    m_isTranscodeUiVerificationPending = false;
+    m_mediaProbeService->cancel();
+    m_frameIndexService->cancel();
+    QTextStream output(stdout);
+    output << "VIDEO_TRANSCODE_UI_RESULT="
+           << (verificationPassed ? "success" : "failure") << '\n'
+           << "DEFAULT_STATE_VALID="
+           << (defaultStateValid ? "true" : "false") << '\n'
+           << "SOURCE_CHANGE_CHECK_VALID="
+           << (sourceChangeCheckValid ? "true" : "false") << '\n'
+           << "PRESET_MAPPING_VALID="
+           << (presetMappingValid ? "true" : "false") << '\n'
+           << "ESTIMATED_SIZE_VALID="
+           << (estimatedSizeValid ? "true" : "false") << '\n'
+           << "FORMAT_SUFFIX_VALID="
+           << (formatSuffixValid ? "true" : "false") << '\n'
+           << "CUSTOM_FPS_VALID="
+           << (customFrameRateValid ? "true" : "false") << '\n'
+           << "KEEP_VFR_VALID="
+           << (keepsFrameRateValid ? "true" : "false") << '\n'
+           << "UPSCALE_DETECTION_VALID="
+           << (upscaleDetectionValid ? "true" : "false") << '\n'
+           << "TASK_LOCK_VALID="
+           << (taskLockValid ? "true" : "false") << '\n'
+           << "RESTORE_VALID="
+           << ((successRestoreValid
+                && failureRestoreValid
+                && cancelRestoreValid) ? "true" : "false") << '\n'
+           << "MUTUAL_EXCLUSION_VALID="
+           << (mutualExclusionValid ? "true" : "false") << '\n'
+           << "LONG_PATH_SCROLL_VALID="
+           << (longPathAndScrollValid ? "true" : "false") << '\n'
+           << "DEFAULT_OUTPUT=" << expectedDefaultOutput << '\n';
+    output.flush();
+    QCoreApplication::exit(verificationPassed ? 0 : 1);
+#endif
+}
+
 void MainWindow::updatePlaybackControls()
 {
     const bool isSequenceExportActive = m_isSequenceExporting
         || m_frameSequenceExportService->isRunning();
     const bool isSequenceVideoActive = m_isCreatingSequenceVideo
         || m_frameSequenceVideoService->isRunning();
-    m_openButton->setEnabled(!isSequenceVideoActive);
+    const bool isTranscodeActive = m_isTranscoding
+        || m_videoTranscodeService->isRunning();
+    m_openButton->setEnabled(!isSequenceVideoActive && !isTranscodeActive);
     m_playButton->setEnabled(
         m_hasMedia
         && m_playbackState != QMediaPlayer::PlayingState
         && !m_isFrameSeekPending
         && !isSequenceExportActive
-        && !isSequenceVideoActive);
+        && !isSequenceVideoActive
+        && !isTranscodeActive);
     m_pauseButton->setEnabled(
         m_hasMedia
         && m_playbackState == QMediaPlayer::PlayingState
-        && !isSequenceVideoActive);
+        && !isSequenceVideoActive
+        && !isTranscodeActive);
     m_stopButton->setEnabled(
-        m_hasMedia && m_playbackState != QMediaPlayer::StoppedState);
+        m_hasMedia
+        && m_playbackState != QMediaPlayer::StoppedState
+        && !isTranscodeActive);
     m_progressSlider->setEnabled(
         m_hasMedia
         && m_duration > 0
         && !m_isFrameSeekPending
         && !isSequenceExportActive
-        && !isSequenceVideoActive);
+        && !isSequenceVideoActive
+        && !isTranscodeActive);
     updateFrameControls();
 }
 
@@ -3926,12 +5148,13 @@ void MainWindow::logPlaybackDiagnostic(const QString &eventText) const
 QString MainWindow::playbackDiagnosticTaskState() const
 {
     return QStringLiteral(
-               "tasks=ffprobe(media:%1,index:%2),ffmpeg(single:%3,sequence:%4,video:%5)")
+               "tasks=ffprobe(media:%1,index:%2),ffmpeg(single:%3,sequence:%4,video:%5,transcode:%6)")
         .arg(m_mediaProbeService->isRunning() ? 1 : 0)
         .arg(m_frameIndexService->isRunning() ? 1 : 0)
         .arg(m_frameExportService->isRunning() ? 1 : 0)
         .arg(m_frameSequenceExportService->isRunning() ? 1 : 0)
-        .arg(m_frameSequenceVideoService->isRunning() ? 1 : 0);
+        .arg(m_frameSequenceVideoService->isRunning() ? 1 : 0)
+        .arg(m_videoTranscodeService->isRunning() ? 1 : 0);
 }
 
 qint64 MainWindow::playbackDiagnosticElapsedMs() const

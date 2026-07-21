@@ -163,7 +163,8 @@ QPushButton[primary="true"]:disabled {
 
 QLineEdit,
 QComboBox,
-QSpinBox {
+QSpinBox,
+QDoubleSpinBox {
     min-height: 30px;
     color: #eee0c3;
     background-color: #0d0e0f;
@@ -175,12 +176,14 @@ QSpinBox {
 
 QLineEdit:focus,
 QComboBox:focus,
-QSpinBox:focus {
+QSpinBox:focus,
+QDoubleSpinBox:focus {
     border-color: #c2933b;
 }
 
 QComboBox:disabled,
 QSpinBox:disabled,
+QDoubleSpinBox:disabled,
 QLineEdit:disabled {
     color: #736e66;
     background-color: #151515;
