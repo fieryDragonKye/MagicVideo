@@ -23,6 +23,7 @@ class QVideoWidget;
 class QVBoxLayout;
 class FrameExportService;
 class FrameSequenceExportService;
+class FrameSequenceVideoService;
 class FrameIndexService;
 class MediaProbeService;
 class VideoPlayerController;
@@ -50,6 +51,10 @@ private slots:
     void exportFrameRange();
     void exportAllFrames();
     void cancelFrameSequenceExport();
+    void selectFrameSequenceVideoDirectory();
+    void selectFrameSequenceVideoOutput();
+    void createFrameSequenceVideo();
+    void cancelFrameSequenceVideo();
     void handleMuteToggled(bool muted);
     void handleVolumeChanged(int volume);
     void handleProgressPressed();
@@ -100,6 +105,24 @@ private slots:
     void handleSequenceExportCanceled(const QString &videoPath,
                                       qint64 startUiFrame,
                                       qint64 endUiFrame);
+    void handleVideoCreationStarted(const QString &sequenceDirectory,
+                                    const QString &outputFilePath,
+                                    qint64 totalFrames,
+                                    qint64 totalDurationUs);
+    void handleVideoCreationProgress(qint64 encodedFrames,
+                                     qint64 totalFrames,
+                                     qint64 outputTimeUs,
+                                     qint64 totalDurationUs);
+    void handleVideoCreationSucceeded(const QString &sequenceDirectory,
+                                      const QString &outputFilePath,
+                                      qint64 totalFrames,
+                                      qint64 expectedDurationUs,
+                                      qint64 actualDurationUs);
+    void handleVideoCreationFailed(const QString &sequenceDirectory,
+                                   const QString &outputFilePath,
+                                   const QString &message);
+    void handleVideoCreationCanceled(const QString &sequenceDirectory,
+                                     const QString &outputFilePath);
     void handleFrameSeekTimeout();
 
 private:
@@ -110,6 +133,8 @@ private:
     static QString valueOrUnknown(const QString &value);
     static QString exportPathWithSuffix(const QString &outputPath,
                                         bool isJpegSelected);
+    static QString mp4PathWithSuffix(const QString &outputPath);
+    static QString formatDurationUs(qint64 durationUs);
 
     void setupUi();
     QFrame *createHeader(QWidget *parentWidget);
@@ -118,6 +143,7 @@ private:
     QFrame *createInfoCard(QWidget *parentWidget);
     QFrame *createTranscodeCard(QWidget *parentWidget);
     QFrame *createExportCard(QWidget *parentWidget);
+    QFrame *createFrameSequenceVideoCard(QWidget *parentWidget);
     void setupSingleFrameExportArea(QWidget *parentWidget,
                                     QVBoxLayout *cardLayout);
     void setupFrameSequenceExportArea(QWidget *parentWidget,
@@ -138,6 +164,7 @@ private:
     void setupIcons();
     void setupStartupVerification();
     void setupMediaUiVerification();
+    void setupFrameSequenceVideoUiVerification();
     void setupPlaybackDiagnostics();
     bool loadStyleSheet();
     QIcon loadIcon(const QString &resourcePath) const;
@@ -148,15 +175,18 @@ private:
     void connectFrameIndexService();
     void connectFrameExportService();
     void connectFrameSequenceExportService();
+    void connectFrameSequenceVideoService();
     bool loadVideoFile(const QString &videoPath);
     void resetPlaybackInfo();
     void resetMediaInfo();
     void resetFrameIndex();
     void resetFrameExport();
     void resetFrameSequenceExport();
+    void resetFrameSequenceVideoTask(bool clearSelection);
     void resetFrameSequenceRange();
     void clearActiveExportTask();
     void clearActiveFrameSequenceExportTask();
+    void clearActiveFrameSequenceVideoTask();
     void recordIndexedFileInfo();
     void clearIndexedFileInfo();
     bool hasIndexedFileChanged() const;
@@ -177,6 +207,7 @@ private:
     void updateFrameControls();
     void updateExportControls();
     void updateFrameSequenceExportControls();
+    void updateFrameSequenceVideoControls();
     QString defaultExportPath(qint64 uiFrameNumber) const;
     QString frameSequenceDirectoryName(qint64 startUiFrame,
                                        qint64 endUiFrame) const;
@@ -202,6 +233,20 @@ private:
         const QString &outputDirectory = QString()) const;
     void finishFrameSequenceExportTask();
     void setFrameSequenceExportStatus(const QString &statusText);
+    QString defaultFrameSequenceVideoOutputPath(
+        const QString &sequenceDirectory) const;
+    bool setFrameSequenceVideoDirectory(const QString &sequenceDirectory,
+                                        QString *errorMessage = nullptr);
+    bool validateFrameSequenceVideoSelection(QString *sequenceDirectory,
+                                             QString *outputFilePath,
+                                             QString *errorMessage) const;
+    bool isCurrentFrameSequenceVideoTask(
+        const QString &sequenceDirectory,
+        const QString &outputFilePath) const;
+    void finishFrameSequenceVideoTask();
+    void setFrameSequenceVideoStatus(const QString &statusText);
+    void completeFrameSequenceVideoUiVerification(
+        const QString &sequenceDirectory);
     void completeMediaUiVerification();
     void updatePlaybackControls();
     void updateTimeLabel(qint64 position);
@@ -219,6 +264,7 @@ private:
     FrameIndexService *m_frameIndexService = nullptr;
     FrameExportService *m_frameExportService = nullptr;
     FrameSequenceExportService *m_frameSequenceExportService = nullptr;
+    FrameSequenceVideoService *m_frameSequenceVideoService = nullptr;
     QTimer *m_frameSeekTimeoutTimer = nullptr;
     QVideoWidget *m_videoWidget = nullptr;
     QPushButton *m_openButton = nullptr;
@@ -236,6 +282,10 @@ private:
     QPushButton *m_exportRangeButton = nullptr;
     QPushButton *m_exportAllButton = nullptr;
     QPushButton *m_cancelSequenceExportButton = nullptr;
+    QPushButton *m_selectSequenceVideoDirectoryButton = nullptr;
+    QPushButton *m_selectSequenceVideoOutputButton = nullptr;
+    QPushButton *m_createSequenceVideoButton = nullptr;
+    QPushButton *m_cancelSequenceVideoButton = nullptr;
     QLineEdit *m_frameNumberEdit = nullptr;
     QLineEdit *m_sequenceStartEdit = nullptr;
     QLineEdit *m_sequenceEndEdit = nullptr;
@@ -267,11 +317,22 @@ private:
     QLabel *m_sequenceExportCurrentFrameLabel = nullptr;
     QLabel *m_sequenceExportStatusLabel = nullptr;
     QLineEdit *m_sequenceExportPathEdit = nullptr;
+    QLineEdit *m_sequenceVideoDirectoryEdit = nullptr;
+    QLineEdit *m_sequenceVideoOutputEdit = nullptr;
+    QProgressBar *m_sequenceVideoProgressBar = nullptr;
+    QLabel *m_sequenceVideoCountLabel = nullptr;
+    QLabel *m_sequenceVideoTimeLabel = nullptr;
+    QLabel *m_sequenceVideoStatusLabel = nullptr;
+    QLineEdit *m_sequenceVideoResultEdit = nullptr;
     QString m_currentVideoPath;
     QString m_activeExportVideoPath;
     QString m_activeExportOutputPath;
     QString m_activeSequenceExportVideoPath;
     QString m_activeSequenceExportOutputDirectory;
+    QString m_selectedSequenceVideoDirectory;
+    QString m_selectedSequenceVideoOutputPath;
+    QString m_activeSequenceVideoDirectory;
+    QString m_activeSequenceVideoOutputPath;
     MediaInfo m_mediaInfo;
     FrameIndex m_frameIndex;
     QMediaPlayer::PlaybackState m_playbackState = QMediaPlayer::StoppedState;
@@ -287,6 +348,10 @@ private:
     qint64 m_activeSequenceEndUiFrame = 0;
     qint64 m_sequenceExportedCount = 0;
     qint64 m_sequenceExportTotalCount = 0;
+    qint64 m_sequenceVideoEncodedFrames = 0;
+    qint64 m_sequenceVideoTotalFrames = 0;
+    qint64 m_sequenceVideoOutputTimeUs = 0;
+    qint64 m_sequenceVideoTotalDurationUs = 0;
     qint64 m_indexedFileSize = -1;
     qint64 m_indexedFileLastModifiedMs = -1;
     bool m_isSeeking = false;
@@ -298,6 +363,8 @@ private:
     bool m_isCancelingExport = false;
     bool m_isSequenceExporting = false;
     bool m_isCancelingSequenceExport = false;
+    bool m_isCreatingSequenceVideo = false;
+    bool m_isCancelingSequenceVideo = false;
     bool m_hasIndexedFileInfo = false;
     bool m_isStyleLoaded = false;
     bool m_isMediaUiVerificationPending = false;

@@ -2,6 +2,7 @@
 
 #include "export/FrameExportService.h"
 #include "export/FrameSequenceExportService.h"
+#include "export/FrameSequenceVideoService.h"
 #include "frame/FrameIndexService.h"
 #include "media/MediaProbeService.h"
 #include "player/VideoPlayerController.h"
@@ -118,6 +119,10 @@ MainWindow::MainWindow(QWidget *parent)
     , m_frameExportService(new FrameExportService(runtimeFfmpegPath(), this))
     , m_frameSequenceExportService(
           new FrameSequenceExportService(runtimeFfmpegPath(), this))
+    , m_frameSequenceVideoService(
+          new FrameSequenceVideoService(runtimeFfmpegPath(),
+                                        runtimeFfprobePath(),
+                                        this))
     , m_frameSeekTimeoutTimer(new QTimer(this))
 {
     m_frameSeekTimeoutTimer->setSingleShot(true);
@@ -134,6 +139,7 @@ MainWindow::MainWindow(QWidget *parent)
     connectFrameIndexService();
     connectFrameExportService();
     connectFrameSequenceExportService();
+    connectFrameSequenceVideoService();
 
     m_playerController->setVideoOutput(m_videoWidget);
     m_playerController->setVolume(m_volumeSlider->value());
@@ -141,14 +147,17 @@ MainWindow::MainWindow(QWidget *parent)
     resetFrameIndex();
     resetFrameExport();
     resetFrameSequenceExport();
+    resetFrameSequenceVideoTask(true);
     updatePlaybackControls();
     setupPlaybackDiagnostics();
     setupStartupVerification();
     setupMediaUiVerification();
+    setupFrameSequenceVideoUiVerification();
 }
 
 MainWindow::~MainWindow()
 {
+    m_frameSequenceVideoService->cancel();
     m_frameSequenceExportService->cancel();
     m_frameExportService->cancel();
     m_frameIndexService->cancel();
@@ -156,6 +165,11 @@ MainWindow::~MainWindow()
 
 void MainWindow::openVideo()
 {
+    if (m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
+        return;
+    }
+
     const QString videoPath = QFileDialog::getOpenFileName(
         this,
         tr("选择视频"),
@@ -171,6 +185,11 @@ void MainWindow::openVideo()
 
 bool MainWindow::loadVideoFile(const QString &videoPath)
 {
+    if (m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
+        return false;
+    }
+
     const QFileInfo videoFile(videoPath);
     if (!videoFile.exists() || !videoFile.isFile() || !videoFile.isReadable()) {
         QMessageBox::warning(this, tr("无法打开视频"),
@@ -213,7 +232,9 @@ void MainWindow::playVideo()
     if (!m_hasMedia
         || m_isFrameSeekPending
         || m_isSequenceExporting
-        || m_frameSequenceExportService->isRunning()) {
+        || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
         return;
     }
 
@@ -297,7 +318,9 @@ void MainWindow::exportCurrentFrame()
         || m_isExporting
         || m_frameExportService->isRunning()
         || m_isSequenceExporting
-        || m_frameSequenceExportService->isRunning()) {
+        || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
         return;
     }
 
@@ -425,6 +448,143 @@ void MainWindow::cancelFrameSequenceExport()
     m_frameSequenceExportService->cancel();
 }
 
+void MainWindow::selectFrameSequenceVideoDirectory()
+{
+    if (m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
+        return;
+    }
+
+    QString initialDirectory = m_selectedSequenceVideoDirectory;
+    if (initialDirectory.isEmpty() && !m_currentVideoPath.isEmpty()) {
+        initialDirectory = QFileInfo(m_currentVideoPath).absolutePath();
+    }
+    const QString sequenceDirectory = QFileDialog::getExistingDirectory(
+        this,
+        tr("选择PNG图片序列目录"),
+        initialDirectory,
+        QFileDialog::ShowDirsOnly);
+    if (sequenceDirectory.isEmpty()) {
+        return;
+    }
+
+    resetFrameSequenceVideoTask(true);
+    QString errorMessage;
+    if (!setFrameSequenceVideoDirectory(sequenceDirectory, &errorMessage)) {
+        setFrameSequenceVideoStatus(errorMessage);
+    }
+}
+
+void MainWindow::selectFrameSequenceVideoOutput()
+{
+    if (m_selectedSequenceVideoDirectory.isEmpty()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
+        return;
+    }
+
+    QString outputPath = QFileDialog::getSaveFileName(
+        this,
+        tr("选择无声MP4输出路径"),
+        m_selectedSequenceVideoOutputPath,
+        tr("MP4 视频 (*.mp4)"),
+        nullptr,
+        QFileDialog::DontConfirmOverwrite);
+    if (outputPath.isEmpty()) {
+        return;
+    }
+
+    outputPath = mp4PathWithSuffix(outputPath);
+    if (QFileInfo(outputPath).suffix().compare(
+            QStringLiteral("mp4"), Qt::CaseInsensitive) != 0) {
+        setFrameSequenceVideoStatus(tr("输出文件扩展名必须为.mp4。"));
+        return;
+    }
+
+    const QFileInfo outputInfo(outputPath);
+    if (outputInfo.exists()) {
+        setFrameSequenceVideoStatus(
+            tr("输出MP4已存在，请重新选择文件名。"));
+        return;
+    }
+    const QFileInfo outputParentInfo(outputInfo.absolutePath());
+    if (!outputParentInfo.exists() || !outputParentInfo.isDir()) {
+        setFrameSequenceVideoStatus(tr("输出父目录不存在或不是目录。"));
+        return;
+    }
+
+    m_selectedSequenceVideoOutputPath = QFileInfo(outputPath)
+                                            .absoluteFilePath();
+    const QString nativePath = QDir::toNativeSeparators(
+        m_selectedSequenceVideoOutputPath);
+    m_sequenceVideoOutputEdit->setText(nativePath);
+    m_sequenceVideoOutputEdit->setToolTip(nativePath);
+    setFrameSequenceVideoStatus(tr("已选择输出MP4。"));
+    updateFrameSequenceVideoControls();
+}
+
+void MainWindow::createFrameSequenceVideo()
+{
+    if (m_isExporting
+        || m_frameExportService->isRunning()
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
+        return;
+    }
+
+    QString sequenceDirectory;
+    QString outputFilePath;
+    QString errorMessage;
+    if (!validateFrameSequenceVideoSelection(&sequenceDirectory,
+                                             &outputFilePath,
+                                             &errorMessage)) {
+        setFrameSequenceVideoStatus(errorMessage);
+        return;
+    }
+
+    resetFrameSeekRequest();
+    m_isSeeking = false;
+    if (m_playbackState == QMediaPlayer::PlayingState) {
+        m_playerController->pause();
+    }
+
+    m_activeSequenceVideoDirectory = sequenceDirectory;
+    m_activeSequenceVideoOutputPath = outputFilePath;
+    m_isCreatingSequenceVideo = true;
+    m_isCancelingSequenceVideo = false;
+    m_sequenceVideoEncodedFrames = 0;
+    m_sequenceVideoTotalFrames = 0;
+    m_sequenceVideoOutputTimeUs = 0;
+    m_sequenceVideoTotalDurationUs = 0;
+    m_sequenceVideoProgressBar->setValue(0);
+    m_sequenceVideoCountLabel->setText(tr("已处理：0 / 0帧"));
+    m_sequenceVideoTimeLabel->setText(
+        tr("输出时间：00:00:00.000 / 00:00:00.000"));
+    m_sequenceVideoResultEdit->clear();
+    m_sequenceVideoResultEdit->setToolTip(QString());
+    setFrameSequenceVideoStatus(tr("正在检查图片序列……"));
+    setStatusText(tr("图片序列生成视频期间已暂停播放，以减少性能占用。"));
+    updatePlaybackControls();
+    m_frameSequenceVideoService->createVideo(sequenceDirectory,
+                                             outputFilePath);
+}
+
+void MainWindow::cancelFrameSequenceVideo()
+{
+    if (!m_isCreatingSequenceVideo
+        || m_isCancelingSequenceVideo
+        || !m_frameSequenceVideoService->isRunning()) {
+        return;
+    }
+
+    m_isCancelingSequenceVideo = true;
+    setFrameSequenceVideoStatus(tr("正在取消视频生成……"));
+    updatePlaybackControls();
+    m_frameSequenceVideoService->cancel();
+}
+
 void MainWindow::handleMuteToggled(bool muted)
 {
     m_playerController->setMuted(muted);
@@ -445,7 +605,9 @@ void MainWindow::handleProgressPressed()
         && m_duration > 0
         && !m_isFrameSeekPending
         && !m_isSequenceExporting
-        && !m_frameSequenceExportService->isRunning()) {
+        && !m_frameSequenceExportService->isRunning()
+        && !m_isCreatingSequenceVideo
+        && !m_frameSequenceVideoService->isRunning()) {
         m_isSeeking = true;
     }
 }
@@ -472,7 +634,9 @@ void MainWindow::handleProgressReleased()
         || m_duration <= 0
         || m_isFrameSeekPending
         || m_isSequenceExporting
-        || m_frameSequenceExportService->isRunning()) {
+        || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
         return;
     }
 
@@ -543,6 +707,11 @@ void MainWindow::handlePlaybackStateChanged(QMediaPlayer::PlaybackState state)
     if (m_isSequenceExporting
         || m_frameSequenceExportService->isRunning()) {
         setStatusText(tr("连续帧导出期间已暂停播放，以减少性能占用。"));
+        return;
+    }
+    if (m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
+        setStatusText(tr("图片序列生成视频期间已暂停播放，以减少性能占用。"));
         return;
     }
 
@@ -619,6 +788,9 @@ void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
     if (m_isSequenceExporting
         || m_frameSequenceExportService->isRunning()) {
         setStatusText(tr("连续帧导出期间已暂停播放，以减少性能占用。"));
+    } else if (m_isCreatingSequenceVideo
+               || m_frameSequenceVideoService->isRunning()) {
+        setStatusText(tr("图片序列生成视频期间已暂停播放，以减少性能占用。"));
     }
     completeMediaUiVerification();
 }
@@ -1116,6 +1288,135 @@ void MainWindow::handleSequenceExportCanceled(const QString &videoPath,
     finishFrameSequenceExportTask();
 }
 
+void MainWindow::handleVideoCreationStarted(
+    const QString &sequenceDirectory,
+    const QString &outputFilePath,
+    qint64 totalFrames,
+    qint64 totalDurationUs)
+{
+    if (m_isCancelingSequenceVideo
+        || !isCurrentFrameSequenceVideoTask(sequenceDirectory,
+                                         outputFilePath)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    m_sequenceVideoTotalFrames = qMax<qint64>(0, totalFrames);
+    m_sequenceVideoTotalDurationUs = qMax<qint64>(0, totalDurationUs);
+    m_sequenceVideoCountLabel->setText(
+        tr("已处理：0 / %1帧").arg(m_sequenceVideoTotalFrames));
+    m_sequenceVideoTimeLabel->setText(
+        tr("输出时间：%1 / %2")
+            .arg(formatDurationUs(0),
+                 formatDurationUs(m_sequenceVideoTotalDurationUs)));
+    setFrameSequenceVideoStatus(tr("正在生成无声视频……"));
+}
+
+void MainWindow::handleVideoCreationProgress(qint64 encodedFrames,
+                                             qint64 totalFrames,
+                                             qint64 outputTimeUs,
+                                             qint64 totalDurationUs)
+{
+    if (!m_isCreatingSequenceVideo
+        || m_isCancelingSequenceVideo
+        || !m_frameSequenceVideoService->isRunning()
+        || totalFrames <= 0
+        || totalFrames != m_sequenceVideoTotalFrames
+        || totalDurationUs != m_sequenceVideoTotalDurationUs) {
+        return;
+    }
+
+    const qint64 safeEncodedFrames = qBound<qint64>(
+        0, encodedFrames, totalFrames);
+    const qint64 safeOutputTimeUs = qBound<qint64>(
+        0, outputTimeUs, qMax<qint64>(0, totalDurationUs));
+    const int percentage = static_cast<int>(
+        static_cast<long double>(safeEncodedFrames) * 100.0L
+        / static_cast<long double>(totalFrames));
+
+    m_sequenceVideoEncodedFrames = safeEncodedFrames;
+    m_sequenceVideoOutputTimeUs = safeOutputTimeUs;
+    m_sequenceVideoProgressBar->setValue(qBound(0, percentage, 100));
+    m_sequenceVideoCountLabel->setText(
+        tr("已处理：%1 / %2帧").arg(safeEncodedFrames).arg(totalFrames));
+    m_sequenceVideoTimeLabel->setText(
+        tr("输出时间：%1 / %2")
+            .arg(formatDurationUs(safeOutputTimeUs),
+                 formatDurationUs(totalDurationUs)));
+}
+
+void MainWindow::handleVideoCreationSucceeded(
+    const QString &sequenceDirectory,
+    const QString &outputFilePath,
+    qint64 totalFrames,
+    qint64 expectedDurationUs,
+    qint64 actualDurationUs)
+{
+    if (m_isCancelingSequenceVideo
+        || !isCurrentFrameSequenceVideoTask(sequenceDirectory,
+                                         outputFilePath)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    m_sequenceVideoEncodedFrames = qMax<qint64>(0, totalFrames);
+    m_sequenceVideoTotalFrames = qMax<qint64>(0, totalFrames);
+    m_sequenceVideoOutputTimeUs = qMax<qint64>(0, actualDurationUs);
+    m_sequenceVideoTotalDurationUs = qMax<qint64>(0, expectedDurationUs);
+    m_sequenceVideoProgressBar->setValue(100);
+    m_sequenceVideoCountLabel->setText(
+        tr("已处理：%1 / %1帧").arg(m_sequenceVideoTotalFrames));
+    m_sequenceVideoTimeLabel->setText(
+        tr("输出时间：%1 / %2")
+            .arg(formatDurationUs(m_sequenceVideoOutputTimeUs),
+                 formatDurationUs(m_sequenceVideoTotalDurationUs)));
+    setFrameSequenceVideoStatus(
+        tr("已成功生成无声MP4，共%1帧。")
+            .arg(m_sequenceVideoTotalFrames));
+    const QString nativeOutputPath = QDir::toNativeSeparators(
+        outputFilePath);
+    m_sequenceVideoResultEdit->setText(nativeOutputPath);
+    m_sequenceVideoResultEdit->setToolTip(nativeOutputPath);
+    setStatusText(tr("无声视频生成完成，播放保持暂停。"));
+    finishFrameSequenceVideoTask();
+}
+
+void MainWindow::handleVideoCreationFailed(
+    const QString &sequenceDirectory,
+    const QString &outputFilePath,
+    const QString &message)
+{
+    if (!isCurrentFrameSequenceVideoTask(sequenceDirectory,
+                                         outputFilePath)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    setFrameSequenceVideoStatus(tr("视频生成失败：%1").arg(message));
+    m_sequenceVideoResultEdit->clear();
+    m_sequenceVideoResultEdit->setToolTip(QString());
+    setStatusText(tr("无声视频生成已结束，播放保持暂停。"));
+    finishFrameSequenceVideoTask();
+}
+
+void MainWindow::handleVideoCreationCanceled(
+    const QString &sequenceDirectory,
+    const QString &outputFilePath)
+{
+    if (!m_isCancelingSequenceVideo
+        || !isCurrentFrameSequenceVideoTask(sequenceDirectory,
+                                             outputFilePath)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    setFrameSequenceVideoStatus(tr("视频生成已取消。"));
+    m_sequenceVideoResultEdit->clear();
+    m_sequenceVideoResultEdit->setToolTip(QString());
+    setStatusText(tr("无声视频生成已取消，播放保持暂停。"));
+    finishFrameSequenceVideoTask();
+}
+
 void MainWindow::handleFrameSeekTimeout()
 {
     if (!m_isFrameSeekPending) {
@@ -1215,6 +1516,30 @@ QString MainWindow::exportPathWithSuffix(const QString &outputPath,
                           : QStringLiteral(".png"));
 }
 
+QString MainWindow::mp4PathWithSuffix(const QString &outputPath)
+{
+    if (!QFileInfo(outputPath).suffix().isEmpty()) {
+        return outputPath;
+    }
+
+    return outputPath + QStringLiteral(".mp4");
+}
+
+QString MainWindow::formatDurationUs(qint64 durationUs)
+{
+    const qint64 totalMilliseconds = qMax<qint64>(0, durationUs) / 1000;
+    const qint64 hours = totalMilliseconds / 3600000;
+    const qint64 minutes = (totalMilliseconds % 3600000) / 60000;
+    const qint64 seconds = (totalMilliseconds % 60000) / 1000;
+    const qint64 milliseconds = totalMilliseconds % 1000;
+
+    return QStringLiteral("%1:%2:%3.%4")
+        .arg(hours, 2, 10, QLatin1Char('0'))
+        .arg(minutes, 2, 10, QLatin1Char('0'))
+        .arg(seconds, 2, 10, QLatin1Char('0'))
+        .arg(milliseconds, 3, 10, QLatin1Char('0'));
+}
+
 void MainWindow::setupUi()
 {
     setWindowTitle(tr("视频播放与转码工具 - VideoMagic"));
@@ -1255,7 +1580,7 @@ QFrame *MainWindow::createHeader(QWidget *parentWidget)
     auto *subtitleLabel = new QLabel(
         tr("本地视频播放 · 逐帧时间索引与定位"), headerFrame);
     subtitleLabel->setObjectName(QStringLiteral("subtitleLabel"));
-    auto *stageLabel = new QLabel(tr("阶段 4D"), headerFrame);
+    auto *stageLabel = new QLabel(tr("阶段 5B"), headerFrame);
     stageLabel->setObjectName(QStringLiteral("headerBadge"));
 
     titleLayout->addWidget(titleLabel);
@@ -1305,6 +1630,7 @@ QScrollArea *MainWindow::createSidePanel(QWidget *parentWidget)
     sideLayout->addWidget(createInfoCard(sideContent));
     sideLayout->addWidget(createTranscodeCard(sideContent));
     sideLayout->addWidget(createExportCard(sideContent));
+    sideLayout->addWidget(createFrameSequenceVideoCard(sideContent));
     sideLayout->addStretch();
 
     scrollArea->setWidget(sideContent);
@@ -1402,6 +1728,106 @@ QFrame *MainWindow::createExportCard(QWidget *parentWidget)
     cardLayout->addWidget(separator);
 
     setupFrameSequenceExportArea(card, cardLayout);
+    return card;
+}
+
+QFrame *MainWindow::createFrameSequenceVideoCard(QWidget *parentWidget)
+{
+    auto *card = new QFrame(parentWidget);
+    card->setObjectName(QStringLiteral("frameSequenceVideoCard"));
+    card->setProperty("card", true);
+    auto *cardLayout = new QVBoxLayout(card);
+    cardLayout->setContentsMargins(12, 12, 12, 12);
+    cardLayout->setSpacing(10);
+    cardLayout->addWidget(
+        createCardHeader(tr("图片序列合成视频"),
+                         QStringLiteral(":/icons/convert.svg"),
+                         tr("无声 MP4"),
+                         card));
+
+    auto *directoryLayout = new QHBoxLayout;
+    m_sequenceVideoDirectoryEdit = new QLineEdit(card);
+    m_sequenceVideoDirectoryEdit->setObjectName(
+        QStringLiteral("sequenceVideoDirectoryEdit"));
+    m_sequenceVideoDirectoryEdit->setReadOnly(true);
+    m_sequenceVideoDirectoryEdit->setPlaceholderText(
+        tr("请选择PNG图片序列目录"));
+    m_selectSequenceVideoDirectoryButton = new QPushButton(
+        tr("选择目录"), card);
+    m_selectSequenceVideoDirectoryButton->setObjectName(
+        QStringLiteral("selectSequenceVideoDirectoryButton"));
+    directoryLayout->addWidget(m_sequenceVideoDirectoryEdit, 1);
+    directoryLayout->addWidget(m_selectSequenceVideoDirectoryButton);
+
+    auto *outputLayout = new QHBoxLayout;
+    m_sequenceVideoOutputEdit = new QLineEdit(card);
+    m_sequenceVideoOutputEdit->setObjectName(
+        QStringLiteral("sequenceVideoOutputEdit"));
+    m_sequenceVideoOutputEdit->setReadOnly(true);
+    m_sequenceVideoOutputEdit->setPlaceholderText(tr("请选择输出MP4"));
+    m_selectSequenceVideoOutputButton = new QPushButton(
+        tr("选择输出"), card);
+    m_selectSequenceVideoOutputButton->setObjectName(
+        QStringLiteral("selectSequenceVideoOutputButton"));
+    outputLayout->addWidget(m_sequenceVideoOutputEdit, 1);
+    outputLayout->addWidget(m_selectSequenceVideoOutputButton);
+
+    auto *descriptionLabel = new QLabel(
+        tr("H.264 / MP4 · 保持原始分辨率 · 按frame_index.csv帧时序生成\n"
+           "生成的视频不包含音频。"),
+        card);
+    descriptionLabel->setProperty("role", QStringLiteral("muted"));
+    descriptionLabel->setWordWrap(true);
+
+    auto *buttonLayout = new QHBoxLayout;
+    m_createSequenceVideoButton = new QPushButton(
+        tr("生成无声MP4"), card);
+    m_createSequenceVideoButton->setObjectName(
+        QStringLiteral("createSequenceVideoButton"));
+    m_createSequenceVideoButton->setProperty("primary", true);
+    m_cancelSequenceVideoButton = new QPushButton(
+        tr("取消生成"), card);
+    m_cancelSequenceVideoButton->setObjectName(
+        QStringLiteral("cancelSequenceVideoButton"));
+    buttonLayout->addWidget(m_createSequenceVideoButton, 1);
+    buttonLayout->addWidget(m_cancelSequenceVideoButton);
+
+    m_sequenceVideoProgressBar = new QProgressBar(card);
+    m_sequenceVideoProgressBar->setObjectName(
+        QStringLiteral("sequenceVideoProgressBar"));
+    m_sequenceVideoProgressBar->setRange(0, 100);
+    m_sequenceVideoProgressBar->setValue(0);
+    m_sequenceVideoProgressBar->setFormat(QStringLiteral("%p%"));
+    m_sequenceVideoCountLabel = new QLabel(tr("已处理：0 / 0帧"), card);
+    m_sequenceVideoCountLabel->setProperty("role", QStringLiteral("muted"));
+    m_sequenceVideoTimeLabel = new QLabel(
+        tr("输出时间：00:00:00.000 / 00:00:00.000"), card);
+    m_sequenceVideoTimeLabel->setProperty("role", QStringLiteral("muted"));
+
+    m_sequenceVideoStatusLabel = new QLabel(
+        tr("请选择连续帧导出目录。"), card);
+    m_sequenceVideoStatusLabel->setObjectName(
+        QStringLiteral("sequenceVideoStatusLabel"));
+    m_sequenceVideoStatusLabel->setProperty("role", QStringLiteral("muted"));
+    m_sequenceVideoStatusLabel->setTextFormat(Qt::PlainText);
+    m_sequenceVideoStatusLabel->setWordWrap(true);
+    m_sequenceVideoResultEdit = new QLineEdit(card);
+    m_sequenceVideoResultEdit->setObjectName(
+        QStringLiteral("sequenceVideoResultEdit"));
+    m_sequenceVideoResultEdit->setReadOnly(true);
+    m_sequenceVideoResultEdit->setPlaceholderText(QStringLiteral("—"));
+
+    cardLayout->addWidget(new QLabel(tr("图片序列目录"), card));
+    cardLayout->addLayout(directoryLayout);
+    cardLayout->addWidget(new QLabel(tr("输出MP4"), card));
+    cardLayout->addLayout(outputLayout);
+    cardLayout->addWidget(descriptionLabel);
+    cardLayout->addLayout(buttonLayout);
+    cardLayout->addWidget(m_sequenceVideoProgressBar);
+    cardLayout->addWidget(m_sequenceVideoCountLabel);
+    cardLayout->addWidget(m_sequenceVideoTimeLabel);
+    cardLayout->addWidget(m_sequenceVideoStatusLabel);
+    cardLayout->addWidget(m_sequenceVideoResultEdit);
     return card;
 }
 
@@ -1717,6 +2143,12 @@ void MainWindow::setupIcons()
         loadIcon(QStringLiteral(":/icons/export.svg")));
     m_exportAllButton->setIcon(
         loadIcon(QStringLiteral(":/icons/export.svg")));
+    m_selectSequenceVideoDirectoryButton->setIcon(
+        loadIcon(QStringLiteral(":/icons/browse.svg")));
+    m_selectSequenceVideoOutputButton->setIcon(
+        loadIcon(QStringLiteral(":/icons/browse.svg")));
+    m_createSequenceVideoButton->setIcon(
+        loadIcon(QStringLiteral(":/icons/convert.svg")));
     m_openButton->setIconSize(iconSize);
     m_playButton->setIconSize(iconSize);
     m_pauseButton->setIconSize(iconSize);
@@ -1725,6 +2157,9 @@ void MainWindow::setupIcons()
     m_exportFrameButton->setIconSize(iconSize);
     m_exportRangeButton->setIconSize(iconSize);
     m_exportAllButton->setIconSize(iconSize);
+    m_selectSequenceVideoDirectoryButton->setIconSize(iconSize);
+    m_selectSequenceVideoOutputButton->setIconSize(iconSize);
+    m_createSequenceVideoButton->setIconSize(iconSize);
 }
 
 bool MainWindow::loadStyleSheet()
@@ -1877,6 +2312,34 @@ void MainWindow::setupMediaUiVerification()
 #endif
 }
 
+void MainWindow::setupFrameSequenceVideoUiVerification()
+{
+#ifndef NDEBUG
+    const QStringList arguments = QCoreApplication::arguments();
+    const int verifyIndex = arguments.indexOf(
+        QStringLiteral("--verify-sequence-video-ui"));
+    if (verifyIndex < 0) {
+        return;
+    }
+
+    if (verifyIndex + 1 >= arguments.size()) {
+        QTimer::singleShot(0, this, []() {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-sequence-video-ui "
+                           "<sequence directory>\n";
+            errorOutput.flush();
+            QCoreApplication::exit(2);
+        });
+        return;
+    }
+
+    const QString sequenceDirectory = arguments.at(verifyIndex + 1);
+    QTimer::singleShot(0, this, [this, sequenceDirectory]() {
+        completeFrameSequenceVideoUiVerification(sequenceDirectory);
+    });
+#endif
+}
+
 void MainWindow::connectUi()
 {
     connect(m_openButton, &QPushButton::clicked, this, &MainWindow::openVideo);
@@ -1903,6 +2366,14 @@ void MainWindow::connectUi()
             this, &MainWindow::exportAllFrames);
     connect(m_cancelSequenceExportButton, &QPushButton::clicked,
             this, &MainWindow::cancelFrameSequenceExport);
+    connect(m_selectSequenceVideoDirectoryButton, &QPushButton::clicked,
+            this, &MainWindow::selectFrameSequenceVideoDirectory);
+    connect(m_selectSequenceVideoOutputButton, &QPushButton::clicked,
+            this, &MainWindow::selectFrameSequenceVideoOutput);
+    connect(m_createSequenceVideoButton, &QPushButton::clicked,
+            this, &MainWindow::createFrameSequenceVideo);
+    connect(m_cancelSequenceVideoButton, &QPushButton::clicked,
+            this, &MainWindow::cancelFrameSequenceVideo);
     connect(m_sequenceStartEdit, &QLineEdit::textChanged,
             this, [this]() { updateFrameSequenceExportControls(); });
     connect(m_sequenceEndEdit, &QLineEdit::textChanged,
@@ -1999,6 +2470,30 @@ void MainWindow::connectFrameSequenceExportService()
             &MainWindow::handleSequenceExportCanceled);
 }
 
+void MainWindow::connectFrameSequenceVideoService()
+{
+    connect(m_frameSequenceVideoService,
+            &FrameSequenceVideoService::videoCreationStarted,
+            this,
+            &MainWindow::handleVideoCreationStarted);
+    connect(m_frameSequenceVideoService,
+            &FrameSequenceVideoService::videoCreationProgress,
+            this,
+            &MainWindow::handleVideoCreationProgress);
+    connect(m_frameSequenceVideoService,
+            &FrameSequenceVideoService::videoCreationSucceeded,
+            this,
+            &MainWindow::handleVideoCreationSucceeded);
+    connect(m_frameSequenceVideoService,
+            &FrameSequenceVideoService::videoCreationFailed,
+            this,
+            &MainWindow::handleVideoCreationFailed);
+    connect(m_frameSequenceVideoService,
+            &FrameSequenceVideoService::videoCreationCanceled,
+            this,
+            &MainWindow::handleVideoCreationCanceled);
+}
+
 void MainWindow::resetPlaybackInfo()
 {
     resetFrameSeekRequest();
@@ -2065,6 +2560,29 @@ void MainWindow::resetFrameSequenceExport()
     updatePlaybackControls();
 }
 
+void MainWindow::resetFrameSequenceVideoTask(bool clearSelection)
+{
+    clearActiveFrameSequenceVideoTask();
+    m_sequenceVideoProgressBar->setValue(0);
+    m_sequenceVideoCountLabel->setText(tr("已处理：0 / 0帧"));
+    m_sequenceVideoTimeLabel->setText(
+        tr("输出时间：00:00:00.000 / 00:00:00.000"));
+    m_sequenceVideoResultEdit->clear();
+    m_sequenceVideoResultEdit->setToolTip(QString());
+
+    if (clearSelection) {
+        m_selectedSequenceVideoDirectory.clear();
+        m_selectedSequenceVideoOutputPath.clear();
+        m_sequenceVideoDirectoryEdit->clear();
+        m_sequenceVideoDirectoryEdit->setToolTip(QString());
+        m_sequenceVideoOutputEdit->clear();
+        m_sequenceVideoOutputEdit->setToolTip(QString());
+        setFrameSequenceVideoStatus(tr("请选择连续帧导出目录。"));
+    }
+
+    updatePlaybackControls();
+}
+
 void MainWindow::resetFrameSequenceRange()
 {
     m_sequenceStartEdit->clear();
@@ -2092,6 +2610,18 @@ void MainWindow::clearActiveFrameSequenceExportTask()
     m_sequenceExportTotalCount = 0;
     m_isSequenceExporting = false;
     m_isCancelingSequenceExport = false;
+}
+
+void MainWindow::clearActiveFrameSequenceVideoTask()
+{
+    m_activeSequenceVideoDirectory.clear();
+    m_activeSequenceVideoOutputPath.clear();
+    m_sequenceVideoEncodedFrames = 0;
+    m_sequenceVideoTotalFrames = 0;
+    m_sequenceVideoOutputTimeUs = 0;
+    m_sequenceVideoTotalDurationUs = 0;
+    m_isCreatingSequenceVideo = false;
+    m_isCancelingSequenceVideo = false;
 }
 
 void MainWindow::recordIndexedFileInfo()
@@ -2244,7 +2774,9 @@ void MainWindow::seekToUiFrame(qint64 uiFrameNumber)
         || !hasUsableFrameIndex()
         || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)
         || m_isSequenceExporting
-        || m_frameSequenceExportService->isRunning()) {
+        || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
         return;
     }
 
@@ -2271,7 +2803,9 @@ void MainWindow::performFrameSeek(qint64 uiFrameNumber)
         || !hasUsableFrameIndex()
         || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)
         || m_isSequenceExporting
-        || m_frameSequenceExportService->isRunning()) {
+        || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()) {
         return;
     }
 
@@ -2321,7 +2855,9 @@ void MainWindow::finishFrameSeekRequest()
     if (isValidUiFrameNumber(queuedUiFrameNumber, m_frameIndex)
         && queuedUiFrameNumber != m_currentUiFrameNumber
         && !m_isSequenceExporting
-        && !m_frameSequenceExportService->isRunning()) {
+        && !m_frameSequenceExportService->isRunning()
+        && !m_isCreatingSequenceVideo
+        && !m_frameSequenceVideoService->isRunning()) {
         performFrameSeek(queuedUiFrameNumber);
         return;
     }
@@ -2371,7 +2907,9 @@ void MainWindow::updateFrameControls()
     const bool canSeekByFrame = m_hasMedia
         && hasUsableFrameIndex()
         && !m_isSequenceExporting
-        && !m_frameSequenceExportService->isRunning();
+        && !m_frameSequenceExportService->isRunning()
+        && !m_isCreatingSequenceVideo
+        && !m_frameSequenceVideoService->isRunning();
     const qint64 internalFrameIndex = canSeekByFrame
         ? frameSeekReferenceInternalIndex()
         : -1;
@@ -2414,7 +2952,9 @@ void MainWindow::updateExportControls()
         && !m_isExporting
         && !m_frameExportService->isRunning()
         && !m_isSequenceExporting
-        && !m_frameSequenceExportService->isRunning();
+        && !m_frameSequenceExportService->isRunning()
+        && !m_isCreatingSequenceVideo
+        && !m_frameSequenceVideoService->isRunning();
     m_exportFrameButton->setEnabled(canExport);
     m_cancelExportButton->setEnabled(
         m_isExporting
@@ -2434,7 +2974,9 @@ void MainWindow::updateFrameSequenceExportControls()
         && !m_frameExportService->isRunning()
         && !m_isFrameSeekPending
         && !m_isSequenceExporting
-        && !m_frameSequenceExportService->isRunning();
+        && !m_frameSequenceExportService->isRunning()
+        && !m_isCreatingSequenceVideo
+        && !m_frameSequenceVideoService->isRunning();
     const bool canPrepare = hasIndex && noExportTask;
 
     qint64 startUiFrame = 0;
@@ -2458,6 +3000,31 @@ void MainWindow::updateFrameSequenceExportControls()
         m_isSequenceExporting
         && !m_isCancelingSequenceExport
         && m_frameSequenceExportService->isRunning());
+    updateFrameSequenceVideoControls();
+}
+
+void MainWindow::updateFrameSequenceVideoControls()
+{
+    const bool isVideoTaskActive = m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning();
+    const bool isOtherExportActive = m_isExporting
+        || m_frameExportService->isRunning()
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning();
+    const bool hasSelection = !m_selectedSequenceVideoDirectory.isEmpty()
+        && !m_selectedSequenceVideoOutputPath.isEmpty();
+
+    m_selectSequenceVideoDirectoryButton->setEnabled(!isVideoTaskActive);
+    m_selectSequenceVideoOutputButton->setEnabled(
+        !isVideoTaskActive
+        && !m_selectedSequenceVideoDirectory.isEmpty());
+    m_createSequenceVideoButton->setEnabled(
+        hasSelection
+        && !isVideoTaskActive
+        && !isOtherExportActive);
+    m_cancelSequenceVideoButton->setEnabled(
+        m_isCreatingSequenceVideo
+        && !m_isCancelingSequenceVideo);
 }
 
 QString MainWindow::frameSequenceDirectoryName(qint64 startUiFrame,
@@ -2534,6 +3101,8 @@ void MainWindow::startFrameSequenceExport(qint64 startUiFrame,
         || m_frameExportService->isRunning()
         || m_isSequenceExporting
         || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning()
         || !isValidUiFrameNumber(startUiFrame, m_frameIndex)
         || !isValidUiFrameNumber(endUiFrame, m_frameIndex)
         || toInternalFrameIndex(startUiFrame)
@@ -2727,6 +3296,324 @@ void MainWindow::finishFrameSequenceExportTask()
 void MainWindow::setFrameSequenceExportStatus(const QString &statusText)
 {
     m_sequenceExportStatusLabel->setText(statusText);
+}
+
+QString MainWindow::defaultFrameSequenceVideoOutputPath(
+    const QString &sequenceDirectory) const
+{
+    const QFileInfo sequenceInfo(sequenceDirectory);
+    const QString directoryName = sequenceInfo.fileName().isEmpty()
+        ? tr("图片序列")
+        : sequenceInfo.fileName();
+    return sequenceInfo.dir().filePath(
+        QStringLiteral("%1_silent.mp4").arg(directoryName));
+}
+
+bool MainWindow::setFrameSequenceVideoDirectory(
+    const QString &sequenceDirectory,
+    QString *errorMessage)
+{
+    const QFileInfo sequenceInfo(sequenceDirectory);
+    if (!sequenceInfo.exists()
+        || !sequenceInfo.isDir()
+        || !sequenceInfo.isReadable()) {
+        if (errorMessage) {
+            *errorMessage = tr("图片序列目录不存在、不是目录或不可读。");
+        }
+        return false;
+    }
+
+    const QString absoluteDirectory = QDir::cleanPath(
+        sequenceInfo.absoluteFilePath());
+    const QFileInfo csvInfo(QDir(absoluteDirectory).filePath(
+        QStringLiteral("frame_index.csv")));
+    if (!csvInfo.exists() || !csvInfo.isFile() || !csvInfo.isReadable()) {
+        if (errorMessage) {
+            *errorMessage = tr("所选目录中缺少可读的frame_index.csv。");
+        }
+        return false;
+    }
+
+    resetFrameSequenceVideoTask(true);
+    m_selectedSequenceVideoDirectory = absoluteDirectory;
+    m_selectedSequenceVideoOutputPath = QFileInfo(
+        defaultFrameSequenceVideoOutputPath(absoluteDirectory))
+                                            .absoluteFilePath();
+    const QString nativeDirectory = QDir::toNativeSeparators(
+        m_selectedSequenceVideoDirectory);
+    const QString nativeOutputPath = QDir::toNativeSeparators(
+        m_selectedSequenceVideoOutputPath);
+    m_sequenceVideoDirectoryEdit->setText(nativeDirectory);
+    m_sequenceVideoDirectoryEdit->setToolTip(nativeDirectory);
+    m_sequenceVideoOutputEdit->setText(nativeOutputPath);
+    m_sequenceVideoOutputEdit->setToolTip(nativeOutputPath);
+    setFrameSequenceVideoStatus(
+        tr("已选择图片序列，等待生成无声视频。"));
+    if (errorMessage) {
+        errorMessage->clear();
+    }
+    updateFrameSequenceVideoControls();
+    return true;
+}
+
+bool MainWindow::validateFrameSequenceVideoSelection(
+    QString *sequenceDirectory,
+    QString *outputFilePath,
+    QString *errorMessage) const
+{
+    const QFileInfo sequenceInfo(m_selectedSequenceVideoDirectory);
+    if (!sequenceInfo.exists()
+        || !sequenceInfo.isDir()
+        || !sequenceInfo.isReadable()) {
+        *errorMessage = tr("图片序列目录不存在、不是目录或不可读。");
+        return false;
+    }
+
+    const QString absoluteDirectory = QDir::cleanPath(
+        sequenceInfo.absoluteFilePath());
+    const QFileInfo csvInfo(QDir(absoluteDirectory).filePath(
+        QStringLiteral("frame_index.csv")));
+    if (!csvInfo.exists() || !csvInfo.isFile() || !csvInfo.isReadable()) {
+        *errorMessage = tr("所选目录中缺少可读的frame_index.csv。");
+        return false;
+    }
+
+    if (m_selectedSequenceVideoOutputPath.trimmed().isEmpty()) {
+        *errorMessage = tr("请选择输出MP4路径。");
+        return false;
+    }
+    const QFileInfo outputInfo(m_selectedSequenceVideoOutputPath);
+    const QString outputFileName = outputInfo.fileName();
+    const QRegularExpression framePngPattern(
+        QStringLiteral("^frame_[0-9]+\\.png$"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (outputFileName.compare(QStringLiteral("frame_index.csv"),
+                               Qt::CaseInsensitive) == 0
+        || framePngPattern.match(outputFileName).hasMatch()) {
+        *errorMessage = tr("输出路径不能指向图片序列的PNG或frame_index.csv。");
+        return false;
+    }
+    if (outputInfo.suffix().compare(QStringLiteral("mp4"),
+                                    Qt::CaseInsensitive) != 0) {
+        *errorMessage = tr("输出文件扩展名必须为.mp4。");
+        return false;
+    }
+
+    const QString absoluteOutputPath = QDir::cleanPath(
+        outputInfo.absoluteFilePath());
+    if (QString::compare(absoluteDirectory,
+                         absoluteOutputPath,
+                         Qt::CaseInsensitive) == 0) {
+        *errorMessage = tr("输出路径不能是图片序列目录本身。");
+        return false;
+    }
+    const QFileInfo absoluteOutputInfo(absoluteOutputPath);
+    if (absoluteOutputInfo.exists()) {
+        *errorMessage = tr("输出MP4已存在，请选择新的文件名。");
+        return false;
+    }
+    const QFileInfo outputParentInfo(absoluteOutputInfo.absolutePath());
+    if (!outputParentInfo.exists()
+        || !outputParentInfo.isDir()
+        || !outputParentInfo.isWritable()) {
+        *errorMessage = tr("输出父目录不存在、不是目录或不可写。");
+        return false;
+    }
+
+    *sequenceDirectory = absoluteDirectory;
+    *outputFilePath = absoluteOutputPath;
+    errorMessage->clear();
+    return true;
+}
+
+bool MainWindow::isCurrentFrameSequenceVideoTask(
+    const QString &sequenceDirectory,
+    const QString &outputFilePath) const
+{
+    const bool directoryMatches = QString::compare(
+        QDir::cleanPath(sequenceDirectory),
+        QDir::cleanPath(m_activeSequenceVideoDirectory),
+        Qt::CaseInsensitive) == 0;
+    const bool outputMatches = QString::compare(
+        QDir::cleanPath(outputFilePath),
+        QDir::cleanPath(m_activeSequenceVideoOutputPath),
+        Qt::CaseInsensitive) == 0;
+    return m_isCreatingSequenceVideo
+        && !m_activeSequenceVideoDirectory.isEmpty()
+        && !m_activeSequenceVideoOutputPath.isEmpty()
+        && directoryMatches
+        && outputMatches;
+}
+
+void MainWindow::finishFrameSequenceVideoTask()
+{
+    clearActiveFrameSequenceVideoTask();
+    updatePlaybackControls();
+}
+
+void MainWindow::setFrameSequenceVideoStatus(const QString &statusText)
+{
+    m_sequenceVideoStatusLabel->setText(statusText);
+}
+
+void MainWindow::completeFrameSequenceVideoUiVerification(
+    const QString &sequenceDirectory)
+{
+#ifndef NDEBUG
+    resize(minimumSize());
+    QApplication::processEvents();
+
+    auto *card = findChild<QFrame *>(
+        QStringLiteral("frameSequenceVideoCard"));
+    const bool initialStateValid = card
+        && m_selectedSequenceVideoDirectory.isEmpty()
+        && !m_createSequenceVideoButton->isEnabled()
+        && !m_cancelSequenceVideoButton->isEnabled();
+
+    QString errorMessage;
+    const bool directoryAccepted = setFrameSequenceVideoDirectory(
+        sequenceDirectory, &errorMessage);
+    const QString expectedOutputPath = directoryAccepted
+        ? QFileInfo(defaultFrameSequenceVideoOutputPath(sequenceDirectory))
+              .absoluteFilePath()
+        : QString();
+    const bool defaultOutputValid = directoryAccepted
+        && m_selectedSequenceVideoOutputPath == expectedOutputPath
+        && m_createSequenceVideoButton->isEnabled();
+
+    const int volumeBeforeLock = m_volumeSlider->value();
+    const bool mutedBeforeLock = m_muteButton->isChecked();
+    m_activeSequenceVideoDirectory = m_selectedSequenceVideoDirectory;
+    m_activeSequenceVideoOutputPath = m_selectedSequenceVideoOutputPath;
+    m_isCreatingSequenceVideo = true;
+    m_isCancelingSequenceVideo = false;
+    updatePlaybackControls();
+    const bool taskLockValid = !m_openButton->isEnabled()
+        && !m_playButton->isEnabled()
+        && !m_progressSlider->isEnabled()
+        && !m_previousFrameButton->isEnabled()
+        && !m_nextFrameButton->isEnabled()
+        && !m_seekFrameButton->isEnabled()
+        && !m_frameNumberEdit->isEnabled()
+        && !m_exportFrameButton->isEnabled()
+        && !m_exportRangeButton->isEnabled()
+        && !m_exportAllButton->isEnabled()
+        && !m_selectSequenceVideoDirectoryButton->isEnabled()
+        && !m_selectSequenceVideoOutputButton->isEnabled()
+        && !m_createSequenceVideoButton->isEnabled()
+        && m_cancelSequenceVideoButton->isEnabled()
+        && m_volumeSlider->value() == volumeBeforeLock
+        && m_muteButton->isChecked() == mutedBeforeLock;
+
+    const QString activeDirectory = m_activeSequenceVideoDirectory;
+    const QString activeOutput = m_activeSequenceVideoOutputPath;
+    handleVideoCreationSucceeded(activeDirectory,
+                                 activeOutput,
+                                 2,
+                                 100000,
+                                 100000);
+    const bool successRestoresControls = !m_isCreatingSequenceVideo
+        && m_createSequenceVideoButton->isEnabled()
+        && !m_cancelSequenceVideoButton->isEnabled()
+        && m_sequenceVideoProgressBar->value() == 100
+        && m_sequenceVideoResultEdit->text()
+            == QDir::toNativeSeparators(activeOutput);
+
+    m_activeSequenceVideoDirectory = m_selectedSequenceVideoDirectory;
+    m_activeSequenceVideoOutputPath = m_selectedSequenceVideoOutputPath;
+    m_isCreatingSequenceVideo = true;
+    updatePlaybackControls();
+    handleVideoCreationFailed(m_activeSequenceVideoDirectory,
+                              m_activeSequenceVideoOutputPath,
+                              tr("验证失败"));
+    const bool failureRestoresControls = !m_isCreatingSequenceVideo
+        && m_createSequenceVideoButton->isEnabled()
+        && !m_cancelSequenceVideoButton->isEnabled()
+        && m_sequenceVideoResultEdit->text().isEmpty();
+
+    m_activeSequenceVideoDirectory = m_selectedSequenceVideoDirectory;
+    m_activeSequenceVideoOutputPath = m_selectedSequenceVideoOutputPath;
+    m_isCreatingSequenceVideo = true;
+    m_isCancelingSequenceVideo = true;
+    updatePlaybackControls();
+    handleVideoCreationCanceled(m_activeSequenceVideoDirectory,
+                                m_activeSequenceVideoOutputPath);
+    const bool cancelRestoresControls = !m_isCreatingSequenceVideo
+        && m_createSequenceVideoButton->isEnabled()
+        && !m_cancelSequenceVideoButton->isEnabled()
+        && m_sequenceVideoResultEdit->text().isEmpty();
+
+    m_isExporting = true;
+    updatePlaybackControls();
+    const bool singleExportDisablesVideoCreation =
+        !m_createSequenceVideoButton->isEnabled();
+    m_isExporting = false;
+    m_isSequenceExporting = true;
+    updatePlaybackControls();
+    const bool sequenceExportDisablesVideoCreation =
+        !m_createSequenceVideoButton->isEnabled();
+    m_isSequenceExporting = false;
+    updatePlaybackControls();
+
+    const QString longChinesePath = QStringLiteral(
+        "E:/中文测试目录/一个用于验证右侧滚动布局不会被超长路径撑开的图片序列/"
+        "合成结果_这是一个很长的中文文件名_silent.mp4");
+    m_sequenceVideoResultEdit->setText(longChinesePath);
+    m_sequenceVideoResultEdit->setToolTip(longChinesePath);
+    QApplication::processEvents();
+    auto *sideScrollArea = findChild<QScrollArea *>(
+        QStringLiteral("sideScrollArea"));
+    const bool longPathAndScrollValid = sideScrollArea
+        && sideScrollArea->horizontalScrollBarPolicy()
+            == Qt::ScrollBarAlwaysOff
+        && sideScrollArea->verticalScrollBarPolicy()
+            == Qt::ScrollBarAsNeeded
+        && sideScrollArea->verticalScrollBar()->maximum() > 0
+        && m_sequenceVideoResultEdit->toolTip() == longChinesePath;
+
+    const bool verificationPassed = initialStateValid
+        && directoryAccepted
+        && defaultOutputValid
+        && taskLockValid
+        && successRestoresControls
+        && failureRestoresControls
+        && cancelRestoresControls
+        && singleExportDisablesVideoCreation
+        && sequenceExportDisablesVideoCreation
+        && longPathAndScrollValid
+        && isVisible()
+        && winId() != 0;
+
+    QTextStream output(stdout);
+    output << "SEQUENCE_VIDEO_UI_RESULT="
+           << (verificationPassed ? "success" : "failure") << '\n'
+           << "DIRECTORY_ACCEPTED="
+           << (directoryAccepted ? "true" : "false") << '\n'
+           << "DEFAULT_OUTPUT_VALID="
+           << (defaultOutputValid ? "true" : "false") << '\n'
+           << "TASK_LOCK_VALID="
+           << (taskLockValid ? "true" : "false") << '\n'
+           << "SUCCESS_RESTORE_VALID="
+           << (successRestoresControls ? "true" : "false") << '\n'
+           << "FAILURE_RESTORE_VALID="
+           << (failureRestoresControls ? "true" : "false") << '\n'
+           << "CANCEL_RESTORE_VALID="
+           << (cancelRestoresControls ? "true" : "false") << '\n'
+           << "MUTUAL_EXCLUSION_VALID="
+           << ((singleExportDisablesVideoCreation
+                && sequenceExportDisablesVideoCreation)
+                   ? "true" : "false") << '\n'
+           << "LONG_PATH_SCROLL_VALID="
+           << (longPathAndScrollValid ? "true" : "false") << '\n'
+           << "DEFAULT_OUTPUT=" << expectedOutputPath << '\n';
+    if (!errorMessage.isEmpty()) {
+        output << "ERROR=" << errorMessage << '\n';
+    }
+    output.flush();
+    QCoreApplication::exit(verificationPassed ? 0 : 1);
+#else
+    Q_UNUSED(sequenceDirectory);
+#endif
 }
 
 void MainWindow::completeMediaUiVerification()
@@ -2981,20 +3868,27 @@ void MainWindow::updatePlaybackControls()
 {
     const bool isSequenceExportActive = m_isSequenceExporting
         || m_frameSequenceExportService->isRunning();
+    const bool isSequenceVideoActive = m_isCreatingSequenceVideo
+        || m_frameSequenceVideoService->isRunning();
+    m_openButton->setEnabled(!isSequenceVideoActive);
     m_playButton->setEnabled(
         m_hasMedia
         && m_playbackState != QMediaPlayer::PlayingState
         && !m_isFrameSeekPending
-        && !isSequenceExportActive);
+        && !isSequenceExportActive
+        && !isSequenceVideoActive);
     m_pauseButton->setEnabled(
-        m_hasMedia && m_playbackState == QMediaPlayer::PlayingState);
+        m_hasMedia
+        && m_playbackState == QMediaPlayer::PlayingState
+        && !isSequenceVideoActive);
     m_stopButton->setEnabled(
         m_hasMedia && m_playbackState != QMediaPlayer::StoppedState);
     m_progressSlider->setEnabled(
         m_hasMedia
         && m_duration > 0
         && !m_isFrameSeekPending
-        && !isSequenceExportActive);
+        && !isSequenceExportActive
+        && !isSequenceVideoActive);
     updateFrameControls();
 }
 
@@ -3032,11 +3926,12 @@ void MainWindow::logPlaybackDiagnostic(const QString &eventText) const
 QString MainWindow::playbackDiagnosticTaskState() const
 {
     return QStringLiteral(
-               "tasks=ffprobe(media:%1,index:%2),ffmpeg(single:%3,sequence:%4)")
+               "tasks=ffprobe(media:%1,index:%2),ffmpeg(single:%3,sequence:%4,video:%5)")
         .arg(m_mediaProbeService->isRunning() ? 1 : 0)
         .arg(m_frameIndexService->isRunning() ? 1 : 0)
         .arg(m_frameExportService->isRunning() ? 1 : 0)
-        .arg(m_frameSequenceExportService->isRunning() ? 1 : 0);
+        .arg(m_frameSequenceExportService->isRunning() ? 1 : 0)
+        .arg(m_frameSequenceVideoService->isRunning() ? 1 : 0);
 }
 
 qint64 MainWindow::playbackDiagnosticElapsedMs() const
