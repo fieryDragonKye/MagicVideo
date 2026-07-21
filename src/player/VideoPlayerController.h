@@ -30,6 +30,7 @@ signals:
     void durationChanged(qint64 duration);
     void playbackStateChanged(QMediaPlayer::PlaybackState state);
     void mediaStatusChanged(QMediaPlayer::MediaStatus status);
+    void bufferProgressChanged(float progress);
     void errorOccurred(QMediaPlayer::Error error, const QString &errorMessage);
 
 private:

@@ -1,10 +1,12 @@
 #include "ui/MainWindow.h"
 
 #include "export/FrameExportService.h"
+#include "export/FrameSequenceExportService.h"
 #include "frame/FrameIndexService.h"
 #include "media/MediaProbeService.h"
 #include "player/VideoPlayerController.h"
 
+#include <QApplication>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
@@ -21,8 +23,12 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QProgressBar>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QRegularExpressionValidator>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSizePolicy>
 #include <QSlider>
 #include <QSplitter>
@@ -31,6 +37,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QVideoWidget>
+#include <QVideoSink>
 #include <QWidget>
 #include <QDebug>
 #include <QtGlobal>
@@ -42,6 +49,8 @@ namespace
 {
 constexpr int kProgressMaximum = 10000;
 constexpr int kDefaultVolume = 100;
+constexpr int kFrameSeekTimeoutMs = 1000;
+constexpr qint64 kLargeSequenceExportThreshold = 500;
 
 QString runtimeFfprobePath()
 {
@@ -54,6 +63,51 @@ QString runtimeFfmpegPath()
     return QDir(QCoreApplication::applicationDirPath())
         .filePath(QStringLiteral("tools/ffmpeg/bin/ffmpeg.exe"));
 }
+
+bool isDirectoryEmpty(const QString &directoryPath)
+{
+    return QDir(directoryPath)
+        .entryList(QDir::AllEntries | QDir::NoDotAndDotDot)
+        .isEmpty();
+}
+
+QString playbackStateText(QMediaPlayer::PlaybackState state)
+{
+    switch (state) {
+    case QMediaPlayer::StoppedState:
+        return QStringLiteral("Stopped");
+    case QMediaPlayer::PlayingState:
+        return QStringLiteral("Playing");
+    case QMediaPlayer::PausedState:
+        return QStringLiteral("Paused");
+    }
+
+    return QStringLiteral("Unknown");
+}
+
+QString mediaStatusText(QMediaPlayer::MediaStatus status)
+{
+    switch (status) {
+    case QMediaPlayer::NoMedia:
+        return QStringLiteral("NoMedia");
+    case QMediaPlayer::LoadingMedia:
+        return QStringLiteral("LoadingMedia");
+    case QMediaPlayer::LoadedMedia:
+        return QStringLiteral("LoadedMedia");
+    case QMediaPlayer::StalledMedia:
+        return QStringLiteral("StalledMedia");
+    case QMediaPlayer::BufferingMedia:
+        return QStringLiteral("BufferingMedia");
+    case QMediaPlayer::BufferedMedia:
+        return QStringLiteral("BufferedMedia");
+    case QMediaPlayer::EndOfMedia:
+        return QStringLiteral("EndOfMedia");
+    case QMediaPlayer::InvalidMedia:
+        return QStringLiteral("InvalidMedia");
+    }
+
+    return QStringLiteral("Unknown");
+}
 }
 
 MainWindow::MainWindow(QWidget *parent)
@@ -62,7 +116,15 @@ MainWindow::MainWindow(QWidget *parent)
     , m_mediaProbeService(new MediaProbeService(runtimeFfprobePath(), this))
     , m_frameIndexService(new FrameIndexService(runtimeFfprobePath(), this))
     , m_frameExportService(new FrameExportService(runtimeFfmpegPath(), this))
+    , m_frameSequenceExportService(
+          new FrameSequenceExportService(runtimeFfmpegPath(), this))
+    , m_frameSeekTimeoutTimer(new QTimer(this))
 {
+    m_frameSeekTimeoutTimer->setSingleShot(true);
+    connect(m_frameSeekTimeoutTimer,
+            &QTimer::timeout,
+            this,
+            &MainWindow::handleFrameSeekTimeout);
     setupUi();
     m_isStyleLoaded = loadStyleSheet();
     setupIcons();
@@ -71,19 +133,23 @@ MainWindow::MainWindow(QWidget *parent)
     connectMediaProbeService();
     connectFrameIndexService();
     connectFrameExportService();
+    connectFrameSequenceExportService();
 
     m_playerController->setVideoOutput(m_videoWidget);
     m_playerController->setVolume(m_volumeSlider->value());
     resetMediaInfo();
     resetFrameIndex();
     resetFrameExport();
+    resetFrameSequenceExport();
     updatePlaybackControls();
+    setupPlaybackDiagnostics();
     setupStartupVerification();
     setupMediaUiVerification();
 }
 
 MainWindow::~MainWindow()
 {
+    m_frameSequenceExportService->cancel();
     m_frameExportService->cancel();
     m_frameIndexService->cancel();
 }
@@ -113,10 +179,17 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
     }
 
     const QString absolutePath = videoFile.absoluteFilePath();
+    m_frameSequenceExportService->cancel();
+    resetFrameSequenceExport();
     m_frameExportService->cancel();
     resetFrameExport();
     m_frameIndexService->cancel();
     m_currentVideoPath = absolutePath;
+    m_lastLoggedBufferProgress = -1.0F;
+    m_probeDiagnosticStartMs = -1;
+    m_indexDiagnosticStartMs = -1;
+    m_lastDiagnosticPositionNs = -1;
+    m_lastDiagnosticVideoFrameNs = -1;
     m_hasMedia = false;
     m_playbackState = QMediaPlayer::StoppedState;
     m_mediaStatus = QMediaPlayer::LoadingMedia;
@@ -137,10 +210,17 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
 
 void MainWindow::playVideo()
 {
-    if (!m_hasMedia) {
+    if (!m_hasMedia
+        || m_isFrameSeekPending
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()) {
         return;
     }
 
+    logPlaybackDiagnostic(
+        QStringLiteral("PLAY_REQUEST position_ms=%1 %2")
+            .arg(m_position)
+            .arg(playbackDiagnosticTaskState()));
     m_playerController->play();
 }
 
@@ -150,6 +230,10 @@ void MainWindow::pauseVideo()
         return;
     }
 
+    logPlaybackDiagnostic(
+        QStringLiteral("PAUSE_REQUEST position_ms=%1 %2")
+            .arg(m_position)
+            .arg(playbackDiagnosticTaskState()));
     m_playerController->pause();
 }
 
@@ -159,6 +243,12 @@ void MainWindow::stopVideo()
         return;
     }
 
+    logPlaybackDiagnostic(
+        QStringLiteral("STOP_REQUEST position_ms=%1 %2")
+            .arg(m_position)
+            .arg(playbackDiagnosticTaskState()));
+    resetFrameSeekRequest();
+    updatePlaybackControls();
     m_playerController->stop();
 }
 
@@ -176,7 +266,7 @@ void MainWindow::seekToEnteredFrame()
 
 void MainWindow::seekToPreviousFrame()
 {
-    const qint64 internalFrameIndex = currentInternalFrameIndex();
+    const qint64 internalFrameIndex = frameSeekReferenceInternalIndex();
     if (internalFrameIndex <= 0) {
         return;
     }
@@ -186,7 +276,7 @@ void MainWindow::seekToPreviousFrame()
 
 void MainWindow::seekToNextFrame()
 {
-    const qint64 internalFrameIndex = currentInternalFrameIndex();
+    const qint64 internalFrameIndex = frameSeekReferenceInternalIndex();
     const qint64 lastInternalFrameIndex =
         static_cast<qint64>(m_frameIndex.frameTimesUs.size()) - 1;
     if (internalFrameIndex < 0
@@ -203,8 +293,11 @@ void MainWindow::exportCurrentFrame()
     if (!m_hasMedia
         || !hasUsableFrameIndex()
         || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)
+        || m_isFrameSeekPending
         || m_isExporting
-        || m_frameExportService->isRunning()) {
+        || m_frameExportService->isRunning()
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()) {
         return;
     }
 
@@ -264,6 +357,74 @@ void MainWindow::cancelFrameExport()
     m_frameExportService->cancel();
 }
 
+void MainWindow::setSequenceStartToCurrentFrame()
+{
+    if (!hasUsableFrameIndex()
+        || !isValidUiFrameNumber(m_currentUiFrameNumber, m_frameIndex)) {
+        return;
+    }
+
+    m_sequenceStartEdit->setText(QString::number(m_currentUiFrameNumber));
+}
+
+void MainWindow::setSequenceEndToCurrentFrame()
+{
+    if (!hasUsableFrameIndex()
+        || !isValidUiFrameNumber(m_currentUiFrameNumber, m_frameIndex)) {
+        return;
+    }
+
+    m_sequenceEndEdit->setText(QString::number(m_currentUiFrameNumber));
+}
+
+void MainWindow::exportFrameRange()
+{
+    qint64 startUiFrame = 0;
+    qint64 endUiFrame = 0;
+    QString errorMessage;
+    if (!readFrameSequenceRange(&startUiFrame,
+                                &endUiFrame,
+                                &errorMessage)) {
+        setFrameSequenceExportStatus(errorMessage);
+        return;
+    }
+
+    startFrameSequenceExport(startUiFrame, endUiFrame);
+}
+
+void MainWindow::exportAllFrames()
+{
+    if (!hasUsableFrameIndex()) {
+        return;
+    }
+
+    const qint64 endUiFrame = static_cast<qint64>(
+        m_frameIndex.frameTimesUs.size());
+    if (!isValidUiFrameNumber(1, m_frameIndex)
+        || !isValidUiFrameNumber(endUiFrame, m_frameIndex)) {
+        setFrameSequenceExportStatus(tr("已扫描帧范围无效。"));
+        return;
+    }
+
+    m_sequenceStartEdit->setText(QStringLiteral("1"));
+    m_sequenceEndEdit->setText(QString::number(endUiFrame));
+    startFrameSequenceExport(1, endUiFrame);
+}
+
+void MainWindow::cancelFrameSequenceExport()
+{
+    if (!m_isSequenceExporting
+        || m_isCancelingSequenceExport
+        || !m_frameSequenceExportService->isRunning()) {
+        return;
+    }
+
+    m_isCancelingSequenceExport = true;
+    setFrameSequenceExportStatus(tr("正在取消连续帧导出……"));
+    updateExportControls();
+    m_frameSequenceExportService->cancel();
+}
+
 void MainWindow::handleMuteToggled(bool muted)
 {
     m_playerController->setMuted(muted);
@@ -280,7 +441,11 @@ void MainWindow::handleVolumeChanged(int volume)
 
 void MainWindow::handleProgressPressed()
 {
-    if (m_hasMedia && m_duration > 0) {
+    if (m_hasMedia
+        && m_duration > 0
+        && !m_isFrameSeekPending
+        && !m_isSequenceExporting
+        && !m_frameSequenceExportService->isRunning()) {
         m_isSeeking = true;
     }
 }
@@ -303,19 +468,29 @@ void MainWindow::handleProgressReleased()
     }
 
     m_isSeeking = false;
-    if (!m_hasMedia || m_duration <= 0) {
+    if (!m_hasMedia
+        || m_duration <= 0
+        || m_isFrameSeekPending
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()) {
         return;
     }
 
     m_position = positionFromSlider(m_progressSlider->value());
     updateTimeLabel(m_position);
     updateCurrentFrame(m_position);
+    logPlaybackDiagnostic(
+        QStringLiteral("SLIDER_SEEK target_ms=%1 playback_state=%2 %3")
+            .arg(m_position)
+            .arg(playbackStateText(m_playbackState))
+            .arg(playbackDiagnosticTaskState()));
     m_playerController->setPosition(m_position);
 }
 
 void MainWindow::handlePositionChanged(qint64 position)
 {
     m_position = qMax<qint64>(0, position);
+    recordPlaybackPositionTiming(m_position);
     if (m_isSeeking) {
         return;
     }
@@ -323,6 +498,17 @@ void MainWindow::handlePositionChanged(qint64 position)
     m_progressSlider->setValue(sliderFromPosition(m_position));
     updateTimeLabel(m_position);
     updateCurrentFrame(m_position);
+    if (m_isFrameSeekPending
+        && m_currentUiFrameNumber == m_activeSeekUiFrameNumber) {
+        logPlaybackDiagnostic(
+            QStringLiteral(
+                "FRAME_SEEK_COMPLETE target_ui=%1 actual_ms=%2 mapped_ui=%3 %4")
+                .arg(m_activeSeekUiFrameNumber)
+                .arg(m_position)
+                .arg(m_currentUiFrameNumber)
+                .arg(playbackDiagnosticTaskState()));
+        finishFrameSeekRequest();
+    }
 }
 
 void MainWindow::handleDurationChanged(qint64 duration)
@@ -343,7 +529,22 @@ void MainWindow::handleDurationChanged(qint64 duration)
 void MainWindow::handlePlaybackStateChanged(QMediaPlayer::PlaybackState state)
 {
     m_playbackState = state;
+    if (state == QMediaPlayer::PlayingState) {
+        m_lastDiagnosticPositionNs = -1;
+        m_lastDiagnosticVideoFrameNs = -1;
+    }
+    logPlaybackDiagnostic(
+        QStringLiteral("PLAYBACK_STATE state=%1 position_ms=%2 %3")
+            .arg(playbackStateText(state))
+            .arg(m_position)
+            .arg(playbackDiagnosticTaskState()));
     updatePlaybackControls();
+
+    if (m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()) {
+        setStatusText(tr("连续帧导出期间已暂停播放，以减少性能占用。"));
+        return;
+    }
 
     if (!m_hasMedia) {
         return;
@@ -370,6 +571,11 @@ void MainWindow::handlePlaybackStateChanged(QMediaPlayer::PlaybackState state)
 void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
 {
     m_mediaStatus = status;
+    logPlaybackDiagnostic(
+        QStringLiteral("MEDIA_STATUS status=%1 position_ms=%2 %3")
+            .arg(mediaStatusText(status))
+            .arg(m_position)
+            .arg(playbackDiagnosticTaskState()));
 
     switch (status) {
     case QMediaPlayer::NoMedia:
@@ -404,18 +610,61 @@ void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
     case QMediaPlayer::InvalidMedia:
         m_hasMedia = false;
         m_isSeeking = false;
+        resetFrameSeekRequest();
         setStatusText(tr("无法加载所选视频"));
         break;
     }
 
     updatePlaybackControls();
+    if (m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()) {
+        setStatusText(tr("连续帧导出期间已暂停播放，以减少性能占用。"));
+    }
     completeMediaUiVerification();
+}
+
+void MainWindow::handleBufferProgressChanged(float progress)
+{
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    if (!m_isPlaybackDiagnosticEnabled) {
+        return;
+    }
+
+    const float boundedProgress = qBound(0.0F, progress, 1.0F);
+    const float change = m_lastLoggedBufferProgress < 0.0F
+        ? 1.0F
+        : qAbs(boundedProgress - m_lastLoggedBufferProgress);
+    const bool isNewBoundary = (qFuzzyIsNull(boundedProgress)
+                                || qFuzzyCompare(boundedProgress, 1.0F))
+        && !qFuzzyCompare(boundedProgress + 1.0F,
+                          m_lastLoggedBufferProgress + 1.0F);
+    if (m_lastLoggedBufferProgress >= 0.0F
+        && change < 0.1F
+        && !isNewBoundary) {
+        return;
+    }
+
+    m_lastLoggedBufferProgress = boundedProgress;
+    logPlaybackDiagnostic(
+        QStringLiteral("BUFFER_PROGRESS value=%1 position_ms=%2 %3")
+            .arg(boundedProgress, 0, 'f', 2)
+            .arg(m_position)
+            .arg(playbackDiagnosticTaskState()));
+#else
+    Q_UNUSED(progress);
+#endif
 }
 
 void MainWindow::handleMediaError(QMediaPlayer::Error error, const QString &errorMessage)
 {
+    logPlaybackDiagnostic(
+        QStringLiteral("MEDIA_ERROR code=%1 message=%2 %3")
+            .arg(static_cast<int>(error))
+            .arg(errorMessage)
+            .arg(playbackDiagnosticTaskState()));
     m_hasMedia = false;
     m_isSeeking = false;
+    resetFrameSeekRequest();
     updatePlaybackControls();
 
     const QString message = errorMessage.isEmpty()
@@ -431,6 +680,10 @@ void MainWindow::handleProbeStarted(const QString &videoPath)
         return;
     }
 
+    m_probeDiagnosticStartMs = playbackDiagnosticElapsedMs();
+    logPlaybackDiagnostic(
+        QStringLiteral("MEDIA_PROBE_START path=%1 %2")
+            .arg(videoPath, playbackDiagnosticTaskState()));
     setMediaInfoStatus(tr("正在读取媒体信息…"));
 }
 
@@ -440,6 +693,14 @@ void MainWindow::handleProbeSucceeded(const MediaInfo &mediaInfo)
         return;
     }
 
+    const qint64 probeElapsedMs = m_probeDiagnosticStartMs >= 0
+        ? playbackDiagnosticElapsedMs() - m_probeDiagnosticStartMs
+        : -1;
+    logPlaybackDiagnostic(
+        QStringLiteral("MEDIA_PROBE_END result=success elapsed_ms=%1 path=%2 %3")
+            .arg(probeElapsedMs)
+            .arg(mediaInfo.filePath, playbackDiagnosticTaskState()));
+    m_probeDiagnosticStartMs = -1;
     m_mediaInfo = mediaInfo;
     m_hasMediaInfo = true;
     updateMediaInfo(m_mediaInfo);
@@ -453,6 +714,16 @@ void MainWindow::handleProbeFailed(const QString &videoPath, const QString &mess
         return;
     }
 
+    const qint64 probeElapsedMs = m_probeDiagnosticStartMs >= 0
+        ? playbackDiagnosticElapsedMs() - m_probeDiagnosticStartMs
+        : -1;
+    logPlaybackDiagnostic(
+        QStringLiteral("MEDIA_PROBE_END result=failed elapsed_ms=%1 path=%2 message=%3 %4")
+            .arg(probeElapsedMs)
+            .arg(videoPath)
+            .arg(message)
+            .arg(playbackDiagnosticTaskState()));
+    m_probeDiagnosticStartMs = -1;
     m_hasMediaInfo = false;
     setMediaInfoStatus(tr("媒体信息读取失败：%1").arg(message));
     updateFrameDisplays();
@@ -476,6 +747,14 @@ void MainWindow::handleProbeCanceled(const QString &videoPath)
         return;
     }
 
+    const qint64 probeElapsedMs = m_probeDiagnosticStartMs >= 0
+        ? playbackDiagnosticElapsedMs() - m_probeDiagnosticStartMs
+        : -1;
+    logPlaybackDiagnostic(
+        QStringLiteral("MEDIA_PROBE_END result=canceled elapsed_ms=%1 path=%2 %3")
+            .arg(probeElapsedMs)
+            .arg(videoPath, playbackDiagnosticTaskState()));
+    m_probeDiagnosticStartMs = -1;
     setMediaInfoStatus(tr("媒体信息读取已取消"));
 }
 
@@ -485,8 +764,13 @@ void MainWindow::handleIndexStarted(const QString &videoPath)
         return;
     }
 
+    m_indexDiagnosticStartMs = playbackDiagnosticElapsedMs();
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_INDEX_START path=%1 %2")
+            .arg(videoPath, playbackDiagnosticTaskState()));
     m_isBuildingFrameIndex = true;
     m_lastIndexProgress = 0;
+    resetFrameSequenceRange();
     setFrameIndexStatus(tr("正在建立帧索引"));
     updateFrameDisplays();
 }
@@ -510,6 +794,15 @@ void MainWindow::handleIndexSucceeded(const FrameIndex &frameIndex)
         return;
     }
 
+    const qint64 indexElapsedMs = m_indexDiagnosticStartMs >= 0
+        ? playbackDiagnosticElapsedMs() - m_indexDiagnosticStartMs
+        : -1;
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_INDEX_END result=success elapsed_ms=%1 frames=%2 path=%3 %4")
+            .arg(indexElapsedMs)
+            .arg(frameIndex.frameTimesUs.size())
+            .arg(frameIndex.filePath, playbackDiagnosticTaskState()));
+    m_indexDiagnosticStartMs = -1;
     m_isBuildingFrameIndex = false;
     if (!frameIndex.isComplete || frameIndex.frameTimesUs.isEmpty()) {
         handleIndexFailed(frameIndex.filePath, tr("索引不完整。"));
@@ -525,6 +818,12 @@ void MainWindow::handleIndexSucceeded(const FrameIndex &frameIndex)
                std::numeric_limits<int>::max())));
     m_frameNumberEdit->setPlaceholderText(
         tr("1～%1").arg(m_lastIndexProgress));
+    m_sequenceStartEdit->setPlaceholderText(
+        tr("1～%1").arg(m_lastIndexProgress));
+    m_sequenceEndEdit->setPlaceholderText(
+        tr("1～%1").arg(m_lastIndexProgress));
+    m_sequenceStartEdit->setText(QStringLiteral("1"));
+    m_sequenceEndEdit->setText(QString::number(m_lastIndexProgress));
     setFrameIndexStatus(
         tr("帧索引建立完成 · 已扫描 %1 帧").arg(m_lastIndexProgress));
     updateFrameDisplays();
@@ -538,9 +837,21 @@ void MainWindow::handleIndexFailed(const QString &videoPath,
         return;
     }
 
+    const qint64 indexElapsedMs = m_indexDiagnosticStartMs >= 0
+        ? playbackDiagnosticElapsedMs() - m_indexDiagnosticStartMs
+        : -1;
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_INDEX_END result=failed elapsed_ms=%1 path=%2 message=%3 %4")
+            .arg(indexElapsedMs)
+            .arg(videoPath)
+            .arg(message)
+            .arg(playbackDiagnosticTaskState()));
+    m_indexDiagnosticStartMs = -1;
     m_isBuildingFrameIndex = false;
+    resetFrameSeekRequest();
     m_frameIndex = FrameIndex{};
     clearIndexedFileInfo();
+    resetFrameSequenceRange();
     setFrameIndexStatus(tr("帧索引建立失败：%1").arg(message));
     updateFrameDisplays();
 
@@ -563,9 +874,19 @@ void MainWindow::handleIndexCanceled(const QString &videoPath)
         return;
     }
 
+    const qint64 indexElapsedMs = m_indexDiagnosticStartMs >= 0
+        ? playbackDiagnosticElapsedMs() - m_indexDiagnosticStartMs
+        : -1;
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_INDEX_END result=canceled elapsed_ms=%1 path=%2 %3")
+            .arg(indexElapsedMs)
+            .arg(videoPath, playbackDiagnosticTaskState()));
+    m_indexDiagnosticStartMs = -1;
     m_isBuildingFrameIndex = false;
+    resetFrameSeekRequest();
     m_frameIndex = FrameIndex{};
     clearIndexedFileInfo();
+    resetFrameSequenceRange();
     setFrameIndexStatus(tr("帧索引建立已取消"));
     updateFrameDisplays();
 }
@@ -579,6 +900,10 @@ void MainWindow::handleExportStarted(const QString &videoPath,
         return;
     }
 
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_EXPORT_START ui=%1 path=%2 %3")
+            .arg(uiFrameNumber)
+            .arg(videoPath, playbackDiagnosticTaskState()));
     setExportStatus(tr("正在导出第%1帧…").arg(uiFrameNumber));
 }
 
@@ -591,6 +916,10 @@ void MainWindow::handleExportSucceeded(const QString &videoPath,
         return;
     }
 
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_EXPORT_END result=success ui=%1 path=%2 %3")
+            .arg(uiFrameNumber)
+            .arg(videoPath, playbackDiagnosticTaskState()));
     setExportStatus(tr("第%1帧导出成功。").arg(uiFrameNumber));
     m_exportPathLabel->setText(QDir::toNativeSeparators(outputPath));
     m_exportPathLabel->setToolTip(QDir::toNativeSeparators(outputPath));
@@ -609,6 +938,12 @@ void MainWindow::handleExportFailed(const QString &videoPath,
         return;
     }
 
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_EXPORT_END result=failed ui=%1 path=%2 message=%3 %4")
+            .arg(uiFrameNumber)
+            .arg(videoPath)
+            .arg(message)
+            .arg(playbackDiagnosticTaskState()));
     setExportStatus(tr("第%1帧导出失败：%2")
                         .arg(uiFrameNumber)
                         .arg(message));
@@ -629,10 +964,173 @@ void MainWindow::handleExportCanceled(const QString &videoPath,
         return;
     }
 
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_EXPORT_END result=canceled ui=%1 path=%2 %3")
+            .arg(uiFrameNumber)
+            .arg(videoPath, playbackDiagnosticTaskState()));
     setExportStatus(tr("已取消导出。"));
     m_exportPathLabel->setText(QStringLiteral("—"));
     m_exportPathLabel->setToolTip(QString());
     finishFrameExportTask();
+}
+
+void MainWindow::handleSequenceExportStarted(
+    const QString &videoPath,
+    qint64 startUiFrame,
+    qint64 endUiFrame,
+    const QString &outputDirectory)
+{
+    if (!isCurrentFrameSequenceExportTask(videoPath,
+                                          startUiFrame,
+                                          endUiFrame,
+                                          outputDirectory)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    logPlaybackDiagnostic(
+        QStringLiteral("SEQUENCE_EXPORT_START range=%1-%2 path=%3 %4")
+            .arg(startUiFrame)
+            .arg(endUiFrame)
+            .arg(videoPath, playbackDiagnosticTaskState()));
+    setStatusText(tr("连续帧导出期间已暂停播放，以减少性能占用。"));
+    setFrameSequenceExportStatus(
+        tr("正在导出第%1帧……").arg(startUiFrame));
+}
+
+void MainWindow::handleSequenceExportProgress(qint64 exportedCount,
+                                              qint64 totalCount,
+                                              qint64 currentUiFrame)
+{
+    if (!m_isSequenceExporting
+        || m_isCancelingSequenceExport
+        || !m_frameSequenceExportService->isRunning()
+        || totalCount <= 0
+        || totalCount != m_sequenceExportTotalCount) {
+        return;
+    }
+
+    const qint64 safeExportedCount = qBound<qint64>(
+        0, exportedCount, totalCount);
+    const qint64 safeCurrentUiFrame = qBound<qint64>(
+        m_activeSequenceStartUiFrame,
+        currentUiFrame,
+        m_activeSequenceEndUiFrame);
+    const int percentage = static_cast<int>(
+        static_cast<long double>(safeExportedCount) * 100.0L
+        / static_cast<long double>(totalCount));
+
+    m_sequenceExportedCount = safeExportedCount;
+    m_sequenceExportProgressBar->setValue(qBound(0, percentage, 100));
+    m_sequenceExportCountLabel->setText(
+        tr("已导出：%1 / %2").arg(safeExportedCount).arg(totalCount));
+    m_sequenceExportCurrentFrameLabel->setText(
+        tr("当前帧：%1").arg(safeCurrentUiFrame));
+    setFrameSequenceExportStatus(
+        tr("正在导出第%1帧……").arg(safeCurrentUiFrame));
+}
+
+void MainWindow::handleSequenceExportSucceeded(
+    const QString &videoPath,
+    qint64 startUiFrame,
+    qint64 endUiFrame,
+    const QString &outputDirectory)
+{
+    if (!isCurrentFrameSequenceExportTask(videoPath,
+                                          startUiFrame,
+                                          endUiFrame,
+                                          outputDirectory)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    logPlaybackDiagnostic(
+        QStringLiteral("SEQUENCE_EXPORT_END result=success range=%1-%2 path=%3 %4")
+            .arg(startUiFrame)
+            .arg(endUiFrame)
+            .arg(videoPath, playbackDiagnosticTaskState()));
+    m_sequenceExportedCount = m_sequenceExportTotalCount;
+    m_sequenceExportProgressBar->setValue(100);
+    m_sequenceExportCountLabel->setText(
+        tr("已导出：%1 / %1").arg(m_sequenceExportTotalCount));
+    m_sequenceExportCurrentFrameLabel->setText(
+        tr("当前帧：%1").arg(endUiFrame));
+    setFrameSequenceExportStatus(
+        tr("已成功导出%1张PNG图片。").arg(m_sequenceExportTotalCount));
+    setStatusText(tr("连续帧导出完成，播放保持暂停。"));
+    const QString nativeOutputDirectory = QDir::toNativeSeparators(
+        outputDirectory);
+    m_sequenceExportPathEdit->setText(nativeOutputDirectory);
+    m_sequenceExportPathEdit->setToolTip(nativeOutputDirectory);
+    finishFrameSequenceExportTask();
+}
+
+void MainWindow::handleSequenceExportFailed(const QString &videoPath,
+                                            qint64 startUiFrame,
+                                            qint64 endUiFrame,
+                                            const QString &message)
+{
+    if (!isCurrentFrameSequenceExportTask(videoPath,
+                                          startUiFrame,
+                                          endUiFrame)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    logPlaybackDiagnostic(
+        QStringLiteral("SEQUENCE_EXPORT_END result=failed range=%1-%2 path=%3 message=%4 %5")
+            .arg(startUiFrame)
+            .arg(endUiFrame)
+            .arg(videoPath)
+            .arg(message)
+            .arg(playbackDiagnosticTaskState()));
+    setFrameSequenceExportStatus(
+        tr("连续帧导出失败：%1").arg(message));
+    setStatusText(tr("连续帧导出已结束，播放保持暂停。"));
+    m_sequenceExportPathEdit->clear();
+    m_sequenceExportPathEdit->setToolTip(QString());
+    finishFrameSequenceExportTask();
+}
+
+void MainWindow::handleSequenceExportCanceled(const QString &videoPath,
+                                              qint64 startUiFrame,
+                                              qint64 endUiFrame)
+{
+    if (!m_isCancelingSequenceExport
+        || !isCurrentFrameSequenceExportTask(videoPath,
+                                              startUiFrame,
+                                              endUiFrame)) {
+        updatePlaybackControls();
+        return;
+    }
+
+    logPlaybackDiagnostic(
+        QStringLiteral("SEQUENCE_EXPORT_END result=canceled range=%1-%2 path=%3 %4")
+            .arg(startUiFrame)
+            .arg(endUiFrame)
+            .arg(videoPath, playbackDiagnosticTaskState()));
+    setFrameSequenceExportStatus(tr("连续帧导出已取消。"));
+    setStatusText(tr("连续帧导出已取消，播放保持暂停。"));
+    m_sequenceExportPathEdit->clear();
+    m_sequenceExportPathEdit->setToolTip(QString());
+    finishFrameSequenceExportTask();
+}
+
+void MainWindow::handleFrameSeekTimeout()
+{
+    if (!m_isFrameSeekPending) {
+        return;
+    }
+
+    logPlaybackDiagnostic(
+        QStringLiteral(
+            "FRAME_SEEK_TIMEOUT active_ui=%1 queued_ui=%2 actual_ms=%3 mapped_ui=%4 %5")
+            .arg(m_activeSeekUiFrameNumber)
+            .arg(m_queuedSeekUiFrameNumber)
+            .arg(m_position)
+            .arg(m_currentUiFrameNumber)
+            .arg(playbackDiagnosticTaskState()));
+    finishFrameSeekRequest();
 }
 
 QString MainWindow::formatTime(qint64 milliseconds)
@@ -757,7 +1255,7 @@ QFrame *MainWindow::createHeader(QWidget *parentWidget)
     auto *subtitleLabel = new QLabel(
         tr("本地视频播放 · 逐帧时间索引与定位"), headerFrame);
     subtitleLabel->setObjectName(QStringLiteral("subtitleLabel"));
-    auto *stageLabel = new QLabel(tr("阶段 3D"), headerFrame);
+    auto *stageLabel = new QLabel(tr("阶段 4D"), headerFrame);
     stageLabel->setObjectName(QStringLiteral("headerBadge"));
 
     titleLayout->addWidget(titleLabel);
@@ -888,44 +1386,149 @@ QFrame *MainWindow::createExportCard(QWidget *parentWidget)
     auto *card = new QFrame(parentWidget);
     card->setProperty("card", true);
     auto *cardLayout = new QVBoxLayout(card);
-    auto *formLayout = new QFormLayout;
     cardLayout->setContentsMargins(12, 12, 12, 12);
     cardLayout->setSpacing(10);
     cardLayout->addWidget(
         createCardHeader(tr("帧导出"),
                          QStringLiteral(":/icons/export.svg"),
-                         tr("单帧导出"),
+                         tr("单帧与连续帧"),
                          card));
 
-    m_exportFrameLabel = new QLabel(QStringLiteral("—"), card);
+    setupSingleFrameExportArea(card, cardLayout);
+
+    auto *separator = new QFrame(card);
+    separator->setObjectName(QStringLiteral("exportSeparator"));
+    separator->setFrameShape(QFrame::HLine);
+    cardLayout->addWidget(separator);
+
+    setupFrameSequenceExportArea(card, cardLayout);
+    return card;
+}
+
+void MainWindow::setupSingleFrameExportArea(QWidget *parentWidget,
+                                            QVBoxLayout *cardLayout)
+{
+    auto *singleFrameTitle = new QLabel(tr("单帧导出"), parentWidget);
+    singleFrameTitle->setProperty("role", QStringLiteral("subsectionTitle"));
+    auto *singleFrameForm = new QFormLayout;
+    m_exportFrameLabel = new QLabel(QStringLiteral("—"), parentWidget);
     m_exportFrameLabel->setProperty("role", QStringLiteral("value"));
     m_exportFrameLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    formLayout->addRow(tr("当前待导出帧号"), m_exportFrameLabel);
+    singleFrameForm->addRow(tr("当前待导出帧号"), m_exportFrameLabel);
 
-    auto *buttonLayout = new QHBoxLayout;
-    m_exportFrameButton = new QPushButton(tr("导出当前帧"), card);
+    auto *singleFrameButtonLayout = new QHBoxLayout;
+    m_exportFrameButton = new QPushButton(tr("导出当前帧"), parentWidget);
     m_exportFrameButton->setObjectName(QStringLiteral("exportFrameButton"));
     m_exportFrameButton->setProperty("primary", true);
-    m_cancelExportButton = new QPushButton(tr("取消导出"), card);
+    m_cancelExportButton = new QPushButton(tr("取消导出"), parentWidget);
     m_cancelExportButton->setObjectName(QStringLiteral("cancelExportButton"));
-    buttonLayout->addWidget(m_exportFrameButton, 1);
-    buttonLayout->addWidget(m_cancelExportButton);
+    singleFrameButtonLayout->addWidget(m_exportFrameButton, 1);
+    singleFrameButtonLayout->addWidget(m_cancelExportButton);
 
-    m_exportStatusLabel = new QLabel(tr("等待导出。"), card);
+    m_exportStatusLabel = new QLabel(tr("等待导出。"), parentWidget);
     m_exportStatusLabel->setProperty("role", QStringLiteral("muted"));
     m_exportStatusLabel->setTextFormat(Qt::PlainText);
     m_exportStatusLabel->setWordWrap(true);
-    m_exportPathLabel = new QLabel(QStringLiteral("—"), card);
+    m_exportPathLabel = new QLabel(QStringLiteral("—"), parentWidget);
     m_exportPathLabel->setProperty("role", QStringLiteral("value"));
     m_exportPathLabel->setTextFormat(Qt::PlainText);
     m_exportPathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_exportPathLabel->setWordWrap(true);
 
-    cardLayout->addLayout(formLayout);
-    cardLayout->addLayout(buttonLayout);
+    cardLayout->addWidget(singleFrameTitle);
+    cardLayout->addLayout(singleFrameForm);
+    cardLayout->addLayout(singleFrameButtonLayout);
     cardLayout->addWidget(m_exportStatusLabel);
     cardLayout->addWidget(m_exportPathLabel);
-    return card;
+}
+
+void MainWindow::setupFrameSequenceExportArea(QWidget *parentWidget,
+                                              QVBoxLayout *cardLayout)
+{
+    auto *sequenceTitle = new QLabel(tr("连续帧导出"), parentWidget);
+    sequenceTitle->setProperty("role", QStringLiteral("subsectionTitle"));
+    cardLayout->addWidget(sequenceTitle);
+
+    const QRegularExpression positiveIntegerExpression(
+        QStringLiteral("^[1-9][0-9]{0,18}$"));
+    auto *rangeLayout = new QGridLayout;
+    auto *startLabel = new QLabel(tr("起始帧"), parentWidget);
+    startLabel->setProperty("role", QStringLiteral("muted"));
+    m_sequenceStartEdit = new QLineEdit(parentWidget);
+    m_sequenceStartEdit->setObjectName(QStringLiteral("sequenceStartEdit"));
+    m_sequenceStartEdit->setAlignment(Qt::AlignCenter);
+    m_sequenceStartEdit->setMaxLength(19);
+    m_sequenceStartEdit->setValidator(
+        new QRegularExpressionValidator(positiveIntegerExpression,
+                                        m_sequenceStartEdit));
+    m_setSequenceStartButton = new QPushButton(tr("当前帧"), parentWidget);
+
+    auto *endLabel = new QLabel(tr("结束帧"), parentWidget);
+    endLabel->setProperty("role", QStringLiteral("muted"));
+    m_sequenceEndEdit = new QLineEdit(parentWidget);
+    m_sequenceEndEdit->setObjectName(QStringLiteral("sequenceEndEdit"));
+    m_sequenceEndEdit->setAlignment(Qt::AlignCenter);
+    m_sequenceEndEdit->setMaxLength(19);
+    m_sequenceEndEdit->setValidator(
+        new QRegularExpressionValidator(positiveIntegerExpression,
+                                        m_sequenceEndEdit));
+    m_setSequenceEndButton = new QPushButton(tr("当前帧"), parentWidget);
+
+    rangeLayout->addWidget(startLabel, 0, 0);
+    rangeLayout->addWidget(m_sequenceStartEdit, 0, 1);
+    rangeLayout->addWidget(m_setSequenceStartButton, 0, 2);
+    rangeLayout->addWidget(endLabel, 1, 0);
+    rangeLayout->addWidget(m_sequenceEndEdit, 1, 1);
+    rangeLayout->addWidget(m_setSequenceEndButton, 1, 2);
+    rangeLayout->setColumnStretch(1, 1);
+
+    auto *sequenceButtonLayout = new QGridLayout;
+    m_exportRangeButton = new QPushButton(tr("导出区间"), parentWidget);
+    m_exportRangeButton->setProperty("primary", true);
+    m_exportAllButton = new QPushButton(tr("导出全部"), parentWidget);
+    m_cancelSequenceExportButton = new QPushButton(
+        tr("取消连续导出"), parentWidget);
+    sequenceButtonLayout->addWidget(m_exportRangeButton, 0, 0);
+    sequenceButtonLayout->addWidget(m_exportAllButton, 0, 1);
+    sequenceButtonLayout->addWidget(m_cancelSequenceExportButton, 1, 0, 1, 2);
+    sequenceButtonLayout->setColumnStretch(0, 1);
+    sequenceButtonLayout->setColumnStretch(1, 1);
+
+    m_sequenceExportProgressBar = new QProgressBar(parentWidget);
+    m_sequenceExportProgressBar->setObjectName(
+        QStringLiteral("sequenceExportProgressBar"));
+    m_sequenceExportProgressBar->setRange(0, 100);
+    m_sequenceExportProgressBar->setValue(0);
+    m_sequenceExportProgressBar->setFormat(QStringLiteral("%p%"));
+    m_sequenceExportCountLabel = new QLabel(
+        tr("已导出：0 / 0"), parentWidget);
+    m_sequenceExportCountLabel->setProperty("role", QStringLiteral("muted"));
+    m_sequenceExportCurrentFrameLabel = new QLabel(
+        tr("当前帧：—"), parentWidget);
+    m_sequenceExportCurrentFrameLabel->setProperty(
+        "role", QStringLiteral("muted"));
+    auto *sequenceProgressLayout = new QHBoxLayout;
+    sequenceProgressLayout->addWidget(m_sequenceExportCountLabel);
+    sequenceProgressLayout->addStretch();
+    sequenceProgressLayout->addWidget(m_sequenceExportCurrentFrameLabel);
+
+    m_sequenceExportStatusLabel = new QLabel(
+        tr("等待连续帧导出。"), parentWidget);
+    m_sequenceExportStatusLabel->setProperty("role", QStringLiteral("muted"));
+    m_sequenceExportStatusLabel->setTextFormat(Qt::PlainText);
+    m_sequenceExportStatusLabel->setWordWrap(true);
+    m_sequenceExportPathEdit = new QLineEdit(parentWidget);
+    m_sequenceExportPathEdit->setObjectName(
+        QStringLiteral("sequenceExportPathEdit"));
+    m_sequenceExportPathEdit->setReadOnly(true);
+    m_sequenceExportPathEdit->setPlaceholderText(QStringLiteral("—"));
+
+    cardLayout->addLayout(rangeLayout);
+    cardLayout->addLayout(sequenceButtonLayout);
+    cardLayout->addWidget(m_sequenceExportProgressBar);
+    cardLayout->addLayout(sequenceProgressLayout);
+    cardLayout->addWidget(m_sequenceExportStatusLabel);
+    cardLayout->addWidget(m_sequenceExportPathEdit);
 }
 
 QWidget *MainWindow::createCardHeader(const QString &title,
@@ -1110,12 +1713,18 @@ void MainWindow::setupIcons()
     m_muteButton->setIcon(loadIcon(QStringLiteral(":/icons/volume.svg")));
     m_exportFrameButton->setIcon(
         loadIcon(QStringLiteral(":/icons/export.svg")));
+    m_exportRangeButton->setIcon(
+        loadIcon(QStringLiteral(":/icons/export.svg")));
+    m_exportAllButton->setIcon(
+        loadIcon(QStringLiteral(":/icons/export.svg")));
     m_openButton->setIconSize(iconSize);
     m_playButton->setIconSize(iconSize);
     m_pauseButton->setIconSize(iconSize);
     m_stopButton->setIconSize(iconSize);
     m_muteButton->setIconSize(iconSize);
     m_exportFrameButton->setIconSize(iconSize);
+    m_exportRangeButton->setIconSize(iconSize);
+    m_exportAllButton->setIconSize(iconSize);
 }
 
 bool MainWindow::loadStyleSheet()
@@ -1173,6 +1782,35 @@ bool MainWindow::verifyResources() const
     }
 
     return true;
+}
+
+void MainWindow::setupPlaybackDiagnostics()
+{
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    const QStringList arguments = QCoreApplication::arguments();
+    const int diagnosticIndex = arguments.indexOf(
+        QStringLiteral("--diagnose-playback"));
+    m_isPlaybackDiagnosticEnabled = diagnosticIndex >= 0;
+    if (m_isPlaybackDiagnosticEnabled) {
+        m_playbackDiagnosticClock.start();
+        if (QVideoSink *videoSink = m_videoWidget->videoSink()) {
+            connect(videoSink,
+                    &QVideoSink::videoFrameChanged,
+                    this,
+                    [this]() { recordVideoFrameTiming(); });
+        }
+        logPlaybackDiagnostic(QStringLiteral(
+            "DIAGNOSTIC_ENABLED thresholds=position:250ms,video_frame:150ms"));
+        if (diagnosticIndex + 1 < arguments.size()
+            && !arguments.at(diagnosticIndex + 1).startsWith(
+                QStringLiteral("--"))) {
+            const QString videoPath = arguments.at(diagnosticIndex + 1);
+            QTimer::singleShot(0, this, [this, videoPath]() {
+                loadVideoFile(videoPath);
+            });
+        }
+    }
+#endif
 }
 
 void MainWindow::setupStartupVerification()
@@ -1255,6 +1893,20 @@ void MainWindow::connectUi()
             this, &MainWindow::exportCurrentFrame);
     connect(m_cancelExportButton, &QPushButton::clicked,
             this, &MainWindow::cancelFrameExport);
+    connect(m_setSequenceStartButton, &QPushButton::clicked,
+            this, &MainWindow::setSequenceStartToCurrentFrame);
+    connect(m_setSequenceEndButton, &QPushButton::clicked,
+            this, &MainWindow::setSequenceEndToCurrentFrame);
+    connect(m_exportRangeButton, &QPushButton::clicked,
+            this, &MainWindow::exportFrameRange);
+    connect(m_exportAllButton, &QPushButton::clicked,
+            this, &MainWindow::exportAllFrames);
+    connect(m_cancelSequenceExportButton, &QPushButton::clicked,
+            this, &MainWindow::cancelFrameSequenceExport);
+    connect(m_sequenceStartEdit, &QLineEdit::textChanged,
+            this, [this]() { updateFrameSequenceExportControls(); });
+    connect(m_sequenceEndEdit, &QLineEdit::textChanged,
+            this, [this]() { updateFrameSequenceExportControls(); });
     connect(m_muteButton, &QPushButton::toggled,
             this, &MainWindow::handleMuteToggled);
     connect(m_volumeSlider, &QSlider::valueChanged,
@@ -1277,6 +1929,10 @@ void MainWindow::connectPlayerController()
             this, &MainWindow::handlePlaybackStateChanged);
     connect(m_playerController, &VideoPlayerController::mediaStatusChanged,
             this, &MainWindow::handleMediaStatusChanged);
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    connect(m_playerController, &VideoPlayerController::bufferProgressChanged,
+            this, &MainWindow::handleBufferProgressChanged);
+#endif
     connect(m_playerController, &VideoPlayerController::errorOccurred,
             this, &MainWindow::handleMediaError);
 }
@@ -1319,8 +1975,33 @@ void MainWindow::connectFrameExportService()
             this, &MainWindow::handleExportCanceled);
 }
 
+void MainWindow::connectFrameSequenceExportService()
+{
+    connect(m_frameSequenceExportService,
+            &FrameSequenceExportService::exportStarted,
+            this,
+            &MainWindow::handleSequenceExportStarted);
+    connect(m_frameSequenceExportService,
+            &FrameSequenceExportService::exportProgress,
+            this,
+            &MainWindow::handleSequenceExportProgress);
+    connect(m_frameSequenceExportService,
+            &FrameSequenceExportService::exportSucceeded,
+            this,
+            &MainWindow::handleSequenceExportSucceeded);
+    connect(m_frameSequenceExportService,
+            &FrameSequenceExportService::exportFailed,
+            this,
+            &MainWindow::handleSequenceExportFailed);
+    connect(m_frameSequenceExportService,
+            &FrameSequenceExportService::exportCanceled,
+            this,
+            &MainWindow::handleSequenceExportCanceled);
+}
+
 void MainWindow::resetPlaybackInfo()
 {
+    resetFrameSeekRequest();
     m_position = 0;
     m_duration = 0;
     m_isSeeking = false;
@@ -1350,6 +2031,7 @@ void MainWindow::resetMediaInfo()
 
 void MainWindow::resetFrameIndex()
 {
+    resetFrameSeekRequest();
     m_frameIndex = FrameIndex{};
     clearIndexedFileInfo();
     m_lastIndexProgress = 0;
@@ -1357,6 +2039,7 @@ void MainWindow::resetFrameIndex()
     m_frameNumberValidator->setRange(1, 1);
     m_frameNumberEdit->clear();
     m_frameNumberEdit->setPlaceholderText(QStringLiteral("—"));
+    resetFrameSequenceRange();
     setFrameIndexStatus(tr("尚未建立帧索引"));
     updateFrameDisplays();
 }
@@ -1370,6 +2053,26 @@ void MainWindow::resetFrameExport()
     updateExportControls();
 }
 
+void MainWindow::resetFrameSequenceExport()
+{
+    clearActiveFrameSequenceExportTask();
+    m_sequenceExportProgressBar->setValue(0);
+    m_sequenceExportCountLabel->setText(tr("已导出：0 / 0"));
+    m_sequenceExportCurrentFrameLabel->setText(tr("当前帧：—"));
+    setFrameSequenceExportStatus(tr("等待连续帧导出。"));
+    m_sequenceExportPathEdit->clear();
+    m_sequenceExportPathEdit->setToolTip(QString());
+    updatePlaybackControls();
+}
+
+void MainWindow::resetFrameSequenceRange()
+{
+    m_sequenceStartEdit->clear();
+    m_sequenceEndEdit->clear();
+    m_sequenceStartEdit->setPlaceholderText(QStringLiteral("—"));
+    m_sequenceEndEdit->setPlaceholderText(QStringLiteral("—"));
+}
+
 void MainWindow::clearActiveExportTask()
 {
     m_activeExportVideoPath.clear();
@@ -1377,6 +2080,18 @@ void MainWindow::clearActiveExportTask()
     m_activeExportUiFrameNumber = 0;
     m_isExporting = false;
     m_isCancelingExport = false;
+}
+
+void MainWindow::clearActiveFrameSequenceExportTask()
+{
+    m_activeSequenceExportVideoPath.clear();
+    m_activeSequenceExportOutputDirectory.clear();
+    m_activeSequenceStartUiFrame = 0;
+    m_activeSequenceEndUiFrame = 0;
+    m_sequenceExportedCount = 0;
+    m_sequenceExportTotalCount = 0;
+    m_isSequenceExporting = false;
+    m_isCancelingSequenceExport = false;
 }
 
 void MainWindow::recordIndexedFileInfo()
@@ -1427,6 +2142,7 @@ void MainWindow::invalidateChangedFrameIndex()
         tr("视频文件已发生变化，请重新加载并建立帧索引");
     setFrameIndexStatus(message);
     setExportStatus(message);
+    setFrameSequenceExportStatus(message);
     updateExportControls();
 }
 
@@ -1504,11 +2220,58 @@ qint64 MainWindow::currentInternalFrameIndex() const
     return findInternalFrameAtTime(m_frameIndex, safePosition * 1000);
 }
 
+qint64 MainWindow::frameSeekReferenceInternalIndex() const
+{
+    if (!hasUsableFrameIndex()) {
+        return -1;
+    }
+
+    if (isValidUiFrameNumber(m_queuedSeekUiFrameNumber, m_frameIndex)) {
+        return toInternalFrameIndex(m_queuedSeekUiFrameNumber);
+    }
+
+    if (m_isFrameSeekPending
+        && isValidUiFrameNumber(m_activeSeekUiFrameNumber, m_frameIndex)) {
+        return toInternalFrameIndex(m_activeSeekUiFrameNumber);
+    }
+
+    return currentInternalFrameIndex();
+}
+
 void MainWindow::seekToUiFrame(qint64 uiFrameNumber)
 {
     if (!m_hasMedia
         || !hasUsableFrameIndex()
-        || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)) {
+        || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()) {
+        return;
+    }
+
+    if (m_isFrameSeekPending) {
+        m_queuedSeekUiFrameNumber = uiFrameNumber;
+        logPlaybackDiagnostic(
+            QStringLiteral("FRAME_SEEK_COALESCED active_ui=%1 queued_ui=%2 %3")
+                .arg(m_activeSeekUiFrameNumber)
+                .arg(uiFrameNumber)
+                .arg(playbackDiagnosticTaskState()));
+        m_frameNumberEdit->setText(QString::number(uiFrameNumber));
+        setStatusText(tr("定位请求已合并，等待定位到第%1帧")
+                          .arg(uiFrameNumber));
+        updateFrameControls();
+        return;
+    }
+
+    performFrameSeek(uiFrameNumber);
+}
+
+void MainWindow::performFrameSeek(qint64 uiFrameNumber)
+{
+    if (!m_hasMedia
+        || !hasUsableFrameIndex()
+        || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()) {
         return;
     }
 
@@ -1520,6 +2283,19 @@ void MainWindow::seekToUiFrame(qint64 uiFrameNumber)
         return;
     }
 
+    m_isFrameSeekPending = true;
+    m_isSeeking = false;
+    m_activeSeekUiFrameNumber = uiFrameNumber;
+    m_queuedSeekUiFrameNumber = 0;
+    m_frameSeekTimeoutTimer->start(kFrameSeekTimeoutMs);
+    logPlaybackDiagnostic(
+        QStringLiteral(
+            "FRAME_SEEK_START target_ui=%1 target_us=%2 target_ms=%3 playback_state=%4 %5")
+            .arg(uiFrameNumber)
+            .arg(frameTimeUs)
+            .arg(frameTimeMs)
+            .arg(playbackStateText(m_playbackState))
+            .arg(playbackDiagnosticTaskState()));
     if (m_playbackState == QMediaPlayer::PlayingState) {
         m_playerController->pause();
     }
@@ -1530,7 +2306,35 @@ void MainWindow::seekToUiFrame(qint64 uiFrameNumber)
             .arg(uiFrameNumber)
             .arg(frameTimeUs)
             .arg(frameTimeMs));
+    updatePlaybackControls();
     m_playerController->setPosition(frameTimeMs);
+}
+
+void MainWindow::finishFrameSeekRequest()
+{
+    m_frameSeekTimeoutTimer->stop();
+    const qint64 queuedUiFrameNumber = m_queuedSeekUiFrameNumber;
+    m_isFrameSeekPending = false;
+    m_activeSeekUiFrameNumber = 0;
+    m_queuedSeekUiFrameNumber = 0;
+
+    if (isValidUiFrameNumber(queuedUiFrameNumber, m_frameIndex)
+        && queuedUiFrameNumber != m_currentUiFrameNumber
+        && !m_isSequenceExporting
+        && !m_frameSequenceExportService->isRunning()) {
+        performFrameSeek(queuedUiFrameNumber);
+        return;
+    }
+
+    updatePlaybackControls();
+}
+
+void MainWindow::resetFrameSeekRequest()
+{
+    m_frameSeekTimeoutTimer->stop();
+    m_isFrameSeekPending = false;
+    m_activeSeekUiFrameNumber = 0;
+    m_queuedSeekUiFrameNumber = 0;
 }
 
 void MainWindow::updateFrameDisplays()
@@ -1564,9 +2368,12 @@ void MainWindow::updateCurrentFrame(qint64 position)
 
 void MainWindow::updateFrameControls()
 {
-    const bool canSeekByFrame = m_hasMedia && hasUsableFrameIndex();
+    const bool canSeekByFrame = m_hasMedia
+        && hasUsableFrameIndex()
+        && !m_isSequenceExporting
+        && !m_frameSequenceExportService->isRunning();
     const qint64 internalFrameIndex = canSeekByFrame
-        ? currentInternalFrameIndex()
+        ? frameSeekReferenceInternalIndex()
         : -1;
     const qint64 lastInternalFrameIndex = canSeekByFrame
         ? static_cast<qint64>(m_frameIndex.frameTimesUs.size()) - 1
@@ -1603,13 +2410,242 @@ void MainWindow::updateExportControls()
     const bool canExport = m_hasMedia
         && hasValidCurrentFrame
         && m_hasIndexedFileInfo
+        && !m_isFrameSeekPending
         && !m_isExporting
-        && !m_frameExportService->isRunning();
+        && !m_frameExportService->isRunning()
+        && !m_isSequenceExporting
+        && !m_frameSequenceExportService->isRunning();
     m_exportFrameButton->setEnabled(canExport);
     m_cancelExportButton->setEnabled(
         m_isExporting
         && !m_isCancelingExport
         && m_frameExportService->isRunning());
+    updateFrameSequenceExportControls();
+}
+
+void MainWindow::updateFrameSequenceExportControls()
+{
+    const bool hasIndex = m_hasMedia
+        && hasUsableFrameIndex()
+        && m_hasIndexedFileInfo;
+    const bool hasValidCurrentFrame = hasIndex
+        && isValidUiFrameNumber(m_currentUiFrameNumber, m_frameIndex);
+    const bool noExportTask = !m_isExporting
+        && !m_frameExportService->isRunning()
+        && !m_isFrameSeekPending
+        && !m_isSequenceExporting
+        && !m_frameSequenceExportService->isRunning();
+    const bool canPrepare = hasIndex && noExportTask;
+
+    qint64 startUiFrame = 0;
+    qint64 endUiFrame = 0;
+    QString rangeError;
+    const bool hasValidRange = readFrameSequenceRange(&startUiFrame,
+                                                      &endUiFrame,
+                                                      &rangeError);
+    Q_UNUSED(startUiFrame);
+    Q_UNUSED(endUiFrame);
+
+    m_sequenceStartEdit->setEnabled(canPrepare);
+    m_sequenceEndEdit->setEnabled(canPrepare);
+    m_setSequenceStartButton->setEnabled(
+        canPrepare && hasValidCurrentFrame);
+    m_setSequenceEndButton->setEnabled(
+        canPrepare && hasValidCurrentFrame);
+    m_exportRangeButton->setEnabled(canPrepare && hasValidRange);
+    m_exportAllButton->setEnabled(canPrepare);
+    m_cancelSequenceExportButton->setEnabled(
+        m_isSequenceExporting
+        && !m_isCancelingSequenceExport
+        && m_frameSequenceExportService->isRunning());
+}
+
+QString MainWindow::frameSequenceDirectoryName(qint64 startUiFrame,
+                                               qint64 endUiFrame) const
+{
+    const QString baseName = QFileInfo(m_currentVideoPath)
+                                 .completeBaseName();
+    const QString videoName = baseName.isEmpty() ? tr("视频") : baseName;
+    const QString startText = QStringLiteral("%1")
+                                  .arg(startUiFrame,
+                                       6,
+                                       10,
+                                       QLatin1Char('0'));
+    const QString endText = QStringLiteral("%1")
+                                .arg(endUiFrame,
+                                     6,
+                                     10,
+                                     QLatin1Char('0'));
+    return QStringLiteral("%1_frames_%2_%3")
+        .arg(videoName, startText, endText);
+}
+
+bool MainWindow::readFrameSequenceRange(qint64 *startUiFrame,
+                                        qint64 *endUiFrame,
+                                        QString *errorMessage) const
+{
+    if (!hasUsableFrameIndex()) {
+        *errorMessage = tr("请等待完整帧索引建立完成。");
+        return false;
+    }
+
+    bool isStartValid = false;
+    bool isEndValid = false;
+    const qint64 requestedStart = m_sequenceStartEdit->text().toLongLong(
+        &isStartValid);
+    const qint64 requestedEnd = m_sequenceEndEdit->text().toLongLong(
+        &isEndValid);
+    if (!isStartValid
+        || !isEndValid
+        || requestedStart <= 0
+        || requestedEnd <= 0) {
+        *errorMessage = tr("起始帧和结束帧必须是正整数。");
+        return false;
+    }
+
+    if (!isValidUiFrameNumber(requestedStart, m_frameIndex)
+        || !isValidUiFrameNumber(requestedEnd, m_frameIndex)) {
+        *errorMessage = tr("帧范围必须位于已扫描总帧数以内。");
+        return false;
+    }
+
+    const qint64 startInternalFrame = toInternalFrameIndex(requestedStart);
+    const qint64 endInternalFrame = toInternalFrameIndex(requestedEnd);
+    if (startInternalFrame < 0
+        || endInternalFrame < 0
+        || startInternalFrame > endInternalFrame) {
+        *errorMessage = tr("起始帧不得大于结束帧。");
+        return false;
+    }
+
+    *startUiFrame = requestedStart;
+    *endUiFrame = requestedEnd;
+    errorMessage->clear();
+    return true;
+}
+
+void MainWindow::startFrameSequenceExport(qint64 startUiFrame,
+                                          qint64 endUiFrame)
+{
+    if (!m_hasMedia
+        || !hasUsableFrameIndex()
+        || m_isFrameSeekPending
+        || m_isExporting
+        || m_frameExportService->isRunning()
+        || m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning()
+        || !isValidUiFrameNumber(startUiFrame, m_frameIndex)
+        || !isValidUiFrameNumber(endUiFrame, m_frameIndex)
+        || toInternalFrameIndex(startUiFrame)
+            > toInternalFrameIndex(endUiFrame)) {
+        return;
+    }
+
+    if (hasIndexedFileChanged()) {
+        invalidateChangedFrameIndex();
+        return;
+    }
+
+    const qint64 totalCount = endUiFrame - startUiFrame + 1;
+    if (totalCount > kLargeSequenceExportThreshold) {
+        const QMessageBox::StandardButton answer = QMessageBox::question(
+            this,
+            tr("确认连续帧导出"),
+            tr("将导出%1张PNG图片，可能占用较大磁盘空间，是否继续？")
+                .arg(totalCount),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            return;
+        }
+    }
+
+    const QString capturedVideoPath = m_currentVideoPath;
+    const FrameIndex capturedFrameIndex = m_frameIndex;
+    const QString parentDirectory = QFileDialog::getExistingDirectory(
+        this,
+        tr("选择连续帧导出位置"),
+        QFileInfo(capturedVideoPath).absolutePath(),
+        QFileDialog::ShowDirsOnly);
+    if (parentDirectory.isEmpty()) {
+        return;
+    }
+
+    if (capturedVideoPath != m_currentVideoPath
+        || !hasUsableFrameIndex()) {
+        return;
+    }
+
+    if (hasIndexedFileChanged()) {
+        invalidateChangedFrameIndex();
+        return;
+    }
+
+    launchFrameSequenceExport(capturedFrameIndex,
+                              capturedVideoPath,
+                              startUiFrame,
+                              endUiFrame,
+                              parentDirectory);
+}
+
+void MainWindow::launchFrameSequenceExport(
+    const FrameIndex &frameIndex,
+    const QString &videoPath,
+    qint64 startUiFrame,
+    qint64 endUiFrame,
+    const QString &parentDirectory)
+{
+    const QFileInfo parentInfo(parentDirectory);
+    if (!parentInfo.exists()
+        || !parentInfo.isDir()
+        || !parentInfo.isWritable()) {
+        setFrameSequenceExportStatus(tr("所选输出父目录不可用或不可写。"));
+        return;
+    }
+
+    const QString outputDirectory = QDir(parentDirectory).absoluteFilePath(
+        frameSequenceDirectoryName(startUiFrame, endUiFrame));
+    const QFileInfo outputInfo(outputDirectory);
+    if (outputInfo.exists()) {
+        if (!outputInfo.isDir() || !outputInfo.isWritable()) {
+            setFrameSequenceExportStatus(
+                tr("最终输出路径不是可写目录，请选择其他位置。"));
+            return;
+        }
+        if (!isDirectoryEmpty(outputDirectory)) {
+            setFrameSequenceExportStatus(
+                tr("最终输出目录已存在且非空，请选择其他位置或先清理目录。"));
+            return;
+        }
+    }
+
+    const qint64 totalCount = endUiFrame - startUiFrame + 1;
+    resetFrameSeekRequest();
+    m_isSeeking = false;
+    m_activeSequenceExportVideoPath = videoPath;
+    m_activeSequenceExportOutputDirectory = outputDirectory;
+    m_activeSequenceStartUiFrame = startUiFrame;
+    m_activeSequenceEndUiFrame = endUiFrame;
+    m_sequenceExportedCount = 0;
+    m_sequenceExportTotalCount = totalCount;
+    m_isSequenceExporting = true;
+    m_isCancelingSequenceExport = false;
+    if (m_playbackState == QMediaPlayer::PlayingState) {
+        m_playerController->pause();
+    }
+    m_sequenceExportProgressBar->setValue(0);
+    m_sequenceExportCountLabel->setText(
+        tr("已导出：0 / %1").arg(totalCount));
+    m_sequenceExportCurrentFrameLabel->setText(tr("当前帧：—"));
+    setFrameSequenceExportStatus(tr("正在启动连续帧导出……"));
+    setStatusText(tr("连续帧导出期间已暂停播放，以减少性能占用。"));
+    m_sequenceExportPathEdit->clear();
+    m_sequenceExportPathEdit->setToolTip(QString());
+    updatePlaybackControls();
+    m_frameSequenceExportService->exportRange(frameIndex,
+                                              startUiFrame,
+                                              endUiFrame,
+                                              outputDirectory);
 }
 
 QString MainWindow::defaultExportPath(qint64 uiFrameNumber) const
@@ -1658,6 +2694,41 @@ void MainWindow::setExportStatus(const QString &statusText)
     m_exportStatusLabel->setText(statusText);
 }
 
+bool MainWindow::isCurrentFrameSequenceExportTask(
+    const QString &videoPath,
+    qint64 startUiFrame,
+    qint64 endUiFrame,
+    const QString &outputDirectory) const
+{
+    const bool videoMatches = QString::compare(
+        QDir::cleanPath(videoPath),
+        QDir::cleanPath(m_activeSequenceExportVideoPath),
+        Qt::CaseInsensitive) == 0;
+    const bool outputMatches = outputDirectory.isEmpty()
+        || QString::compare(
+               QDir::cleanPath(outputDirectory),
+               QDir::cleanPath(m_activeSequenceExportOutputDirectory),
+               Qt::CaseInsensitive) == 0;
+    return m_isSequenceExporting
+        && m_activeSequenceExportVideoPath == m_currentVideoPath
+        && !m_activeSequenceExportOutputDirectory.isEmpty()
+        && videoMatches
+        && startUiFrame == m_activeSequenceStartUiFrame
+        && endUiFrame == m_activeSequenceEndUiFrame
+        && outputMatches;
+}
+
+void MainWindow::finishFrameSequenceExportTask()
+{
+    clearActiveFrameSequenceExportTask();
+    updatePlaybackControls();
+}
+
+void MainWindow::setFrameSequenceExportStatus(const QString &statusText)
+{
+    m_sequenceExportStatusLabel->setText(statusText);
+}
+
 void MainWindow::completeMediaUiVerification()
 {
 #ifndef NDEBUG
@@ -1667,6 +2738,9 @@ void MainWindow::completeMediaUiVerification()
         || !hasUsableFrameIndex()) {
         return;
     }
+
+    resize(minimumSize());
+    QApplication::processEvents();
 
     const bool hasAudio = !m_mediaInfo.audioCodec.isEmpty();
     const QString expectedAudioCodec = hasAudio
@@ -1715,6 +2789,102 @@ void MainWindow::completeMediaUiVerification()
         && m_exportFrameButton->isEnabled()
         && !m_cancelExportButton->isEnabled()
         && m_exportStatusLabel->text() == tr("等待导出。");
+    const qint64 scannedFrameCount = static_cast<qint64>(
+        m_frameIndex.frameTimesUs.size());
+    const bool sequenceExportControlsValid =
+        m_sequenceStartEdit->isEnabled()
+        && m_sequenceEndEdit->isEnabled()
+        && m_sequenceStartEdit->text() == QStringLiteral("1")
+        && m_sequenceEndEdit->text() == QString::number(scannedFrameCount)
+        && m_setSequenceStartButton->isEnabled()
+        && m_setSequenceEndButton->isEnabled()
+        && m_exportRangeButton->isEnabled()
+        && m_exportAllButton->isEnabled()
+        && !m_cancelSequenceExportButton->isEnabled()
+        && m_sequenceExportProgressBar->value() == 0
+        && m_sequenceExportCountLabel->text() == tr("已导出：0 / 0")
+        && m_sequenceExportCurrentFrameLabel->text() == tr("当前帧：—")
+        && m_sequenceExportStatusLabel->text()
+            == tr("等待连续帧导出。")
+        && m_sequenceExportPathEdit->text().isEmpty()
+        && !m_frameSequenceExportService->isRunning();
+    qint64 verifiedStartUiFrame = 0;
+    qint64 verifiedEndUiFrame = 0;
+    QString rangeError;
+    const bool defaultRangeValid = readFrameSequenceRange(
+        &verifiedStartUiFrame,
+        &verifiedEndUiFrame,
+        &rangeError)
+        && verifiedStartUiFrame == 1
+        && verifiedEndUiFrame == scannedFrameCount;
+    m_sequenceStartEdit->setText(QStringLiteral("0"));
+    const bool zeroRangeRejected = !readFrameSequenceRange(
+        &verifiedStartUiFrame,
+        &verifiedEndUiFrame,
+        &rangeError);
+    m_sequenceStartEdit->setText(QStringLiteral("2"));
+    m_sequenceEndEdit->setText(QStringLiteral("1"));
+    const bool reversedRangeRejected = !readFrameSequenceRange(
+        &verifiedStartUiFrame,
+        &verifiedEndUiFrame,
+        &rangeError);
+    m_sequenceStartEdit->setText(
+        QStringLiteral("9223372036854775807"));
+    m_sequenceEndEdit->setText(QString::number(scannedFrameCount));
+    const bool outOfRangeQint64Rejected = !readFrameSequenceRange(
+        &verifiedStartUiFrame,
+        &verifiedEndUiFrame,
+        &rangeError);
+    m_sequenceStartEdit->setText(QStringLiteral("1"));
+    m_sequenceEndEdit->setText(QString::number(scannedFrameCount));
+    const bool sequenceRangeValidationValid = defaultRangeValid
+        && zeroRangeRejected
+        && reversedRangeRejected
+        && outOfRangeQint64Rejected;
+
+    const int volumeBeforeTaskLock = m_volumeSlider->value();
+    const bool mutedBeforeTaskLock = m_muteButton->isChecked();
+    m_isSequenceExporting = true;
+    updatePlaybackControls();
+    const bool sequenceTaskDisablesOtherExports =
+        !m_exportFrameButton->isEnabled()
+        && !m_exportRangeButton->isEnabled()
+        && !m_exportAllButton->isEnabled();
+    const bool sequencePlaybackLockValid =
+        !m_playButton->isEnabled()
+        && !m_progressSlider->isEnabled()
+        && !m_previousFrameButton->isEnabled()
+        && !m_nextFrameButton->isEnabled()
+        && !m_seekFrameButton->isEnabled()
+        && !m_frameNumberEdit->isEnabled()
+        && m_volumeSlider->value() == volumeBeforeTaskLock
+        && m_muteButton->isChecked() == mutedBeforeTaskLock;
+    m_isSequenceExporting = false;
+    m_isExporting = true;
+    updatePlaybackControls();
+    const bool singleTaskDisablesSequenceExports =
+        !m_exportRangeButton->isEnabled()
+        && !m_exportAllButton->isEnabled();
+    m_isExporting = false;
+    updatePlaybackControls();
+    const bool exportMutualExclusionValid =
+        sequenceTaskDisablesOtherExports
+        && singleTaskDisablesSequenceExports
+        && m_exportFrameButton->isEnabled()
+        && m_exportRangeButton->isEnabled()
+        && m_exportAllButton->isEnabled();
+    m_isFrameSeekPending = true;
+    m_activeSeekUiFrameNumber = 2;
+    m_queuedSeekUiFrameNumber = 3;
+    updatePlaybackControls();
+    const bool frameSeekProtectionValid =
+        frameSeekReferenceInternalIndex() == toInternalFrameIndex(3)
+        && !m_playButton->isEnabled()
+        && !m_progressSlider->isEnabled()
+        && m_seekFrameButton->isEnabled()
+        && m_nextFrameButton->isEnabled();
+    resetFrameSeekRequest();
+    updatePlaybackControls();
     const QString defaultFileName = QFileInfo(
         defaultExportPath(1)).fileName();
     const QString expectedDefaultFileName = QStringLiteral("%1_frame_000001.png")
@@ -1729,11 +2899,31 @@ void MainWindow::completeMediaUiVerification()
             == QStringLiteral("frame.png")
         && exportPathWithSuffix(QStringLiteral("frame.jpeg"), false)
             == QStringLiteral("frame.jpeg");
+    const QString expectedSequenceDirectory = QStringLiteral(
+        "%1_frames_000001_%2")
+        .arg(QFileInfo(m_currentVideoPath).completeBaseName())
+        .arg(scannedFrameCount, 6, 10, QLatin1Char('0'));
+    const bool sequenceDirectoryRuleValid =
+        frameSequenceDirectoryName(1, scannedFrameCount)
+        == expectedSequenceDirectory;
+    auto *sideScrollArea = findChild<QScrollArea *>(
+        QStringLiteral("sideScrollArea"));
+    const bool smallWindowScrollValid = sideScrollArea
+        && sideScrollArea->verticalScrollBarPolicy()
+            == Qt::ScrollBarAsNeeded
+        && sideScrollArea->verticalScrollBar()->maximum() > 0;
     const bool verificationPassed = labelsValid
         && playerPathMatches
         && frameControlsValid
         && exportControlsValid
+        && sequenceExportControlsValid
+        && sequenceRangeValidationValid
+        && exportMutualExclusionValid
+        && sequencePlaybackLockValid
+        && frameSeekProtectionValid
         && exportPathRulesValid
+        && sequenceDirectoryRuleValid
+        && smallWindowScrollValid
         && isVisible()
         && winId() != 0
         && verifyResources();
@@ -1764,6 +2954,22 @@ void MainWindow::completeMediaUiVerification()
            << "EXPORT_PATH_RULES_VALID="
            << (exportPathRulesValid ? "true" : "false") << '\n'
            << "DEFAULT_EXPORT_FILE=" << defaultFileName << '\n'
+           << "SEQUENCE_EXPORT_CONTROLS_VALID="
+           << (sequenceExportControlsValid ? "true" : "false") << '\n'
+           << "SEQUENCE_RANGE_VALIDATION_VALID="
+           << (sequenceRangeValidationValid ? "true" : "false") << '\n'
+           << "EXPORT_MUTUAL_EXCLUSION_VALID="
+           << (exportMutualExclusionValid ? "true" : "false") << '\n'
+           << "SEQUENCE_PLAYBACK_LOCK_VALID="
+           << (sequencePlaybackLockValid ? "true" : "false") << '\n'
+           << "FRAME_SEEK_PROTECTION_VALID="
+           << (frameSeekProtectionValid ? "true" : "false") << '\n'
+           << "SEQUENCE_DIRECTORY_RULE_VALID="
+           << (sequenceDirectoryRuleValid ? "true" : "false") << '\n'
+           << "DEFAULT_SEQUENCE_DIRECTORY="
+           << expectedSequenceDirectory << '\n'
+           << "SMALL_WINDOW_SCROLL_VALID="
+           << (smallWindowScrollValid ? "true" : "false") << '\n'
            << "PLAYER_PATH_MATCH="
            << (playerPathMatches ? "true" : "false") << '\n';
     output.flush();
@@ -1773,13 +2979,22 @@ void MainWindow::completeMediaUiVerification()
 
 void MainWindow::updatePlaybackControls()
 {
+    const bool isSequenceExportActive = m_isSequenceExporting
+        || m_frameSequenceExportService->isRunning();
     m_playButton->setEnabled(
-        m_hasMedia && m_playbackState != QMediaPlayer::PlayingState);
+        m_hasMedia
+        && m_playbackState != QMediaPlayer::PlayingState
+        && !m_isFrameSeekPending
+        && !isSequenceExportActive);
     m_pauseButton->setEnabled(
         m_hasMedia && m_playbackState == QMediaPlayer::PlayingState);
     m_stopButton->setEnabled(
         m_hasMedia && m_playbackState != QMediaPlayer::StoppedState);
-    m_progressSlider->setEnabled(m_hasMedia && m_duration > 0);
+    m_progressSlider->setEnabled(
+        m_hasMedia
+        && m_duration > 0
+        && !m_isFrameSeekPending
+        && !isSequenceExportActive);
     updateFrameControls();
 }
 
@@ -1792,6 +3007,97 @@ void MainWindow::updateTimeLabel(qint64 position)
 void MainWindow::setStatusText(const QString &statusText)
 {
     m_statusLabel->setText(statusText);
+}
+
+void MainWindow::logPlaybackDiagnostic(const QString &eventText) const
+{
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    if (!m_isPlaybackDiagnosticEnabled) {
+        return;
+    }
+
+    const double elapsedMs = static_cast<double>(
+        m_playbackDiagnosticClock.nsecsElapsed()) / 1000000.0;
+    QTextStream output(stderr);
+    output << QStringLiteral("[PlaybackDiagnostic +%1ms] %2")
+                  .arg(elapsedMs, 0, 'f', 3)
+                  .arg(eventText)
+           << '\n';
+    output.flush();
+#else
+    Q_UNUSED(eventText);
+#endif
+}
+
+QString MainWindow::playbackDiagnosticTaskState() const
+{
+    return QStringLiteral(
+               "tasks=ffprobe(media:%1,index:%2),ffmpeg(single:%3,sequence:%4)")
+        .arg(m_mediaProbeService->isRunning() ? 1 : 0)
+        .arg(m_frameIndexService->isRunning() ? 1 : 0)
+        .arg(m_frameExportService->isRunning() ? 1 : 0)
+        .arg(m_frameSequenceExportService->isRunning() ? 1 : 0);
+}
+
+qint64 MainWindow::playbackDiagnosticElapsedMs() const
+{
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    if (m_isPlaybackDiagnosticEnabled
+        && m_playbackDiagnosticClock.isValid()) {
+        return m_playbackDiagnosticClock.elapsed();
+    }
+#endif
+    return -1;
+}
+
+void MainWindow::recordPlaybackPositionTiming(qint64 position)
+{
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    if (!m_isPlaybackDiagnosticEnabled) {
+        return;
+    }
+
+    const qint64 nowNs = m_playbackDiagnosticClock.nsecsElapsed();
+    if (m_lastDiagnosticPositionNs >= 0
+        && m_playbackState == QMediaPlayer::PlayingState) {
+        const double intervalMs = static_cast<double>(
+            nowNs - m_lastDiagnosticPositionNs) / 1000000.0;
+        if (intervalMs > 250.0) {
+            logPlaybackDiagnostic(
+                QStringLiteral("POSITION_GAP interval_ms=%1 position_ms=%2 %3")
+                    .arg(intervalMs, 0, 'f', 3)
+                    .arg(position)
+                    .arg(playbackDiagnosticTaskState()));
+        }
+    }
+    m_lastDiagnosticPositionNs = nowNs;
+#else
+    Q_UNUSED(position);
+#endif
+}
+
+void MainWindow::recordVideoFrameTiming()
+{
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    if (!m_isPlaybackDiagnosticEnabled) {
+        return;
+    }
+
+    const qint64 nowNs = m_playbackDiagnosticClock.nsecsElapsed();
+    if (m_lastDiagnosticVideoFrameNs >= 0
+        && m_playbackState == QMediaPlayer::PlayingState) {
+        const double intervalMs = static_cast<double>(
+            nowNs - m_lastDiagnosticVideoFrameNs) / 1000000.0;
+        if (intervalMs > 150.0) {
+            logPlaybackDiagnostic(
+                QStringLiteral("VIDEO_FRAME_GAP interval_ms=%1 position_ms=%2 %3")
+                    .arg(intervalMs, 0, 'f', 3)
+                    .arg(m_position)
+                    .arg(playbackDiagnosticTaskState()));
+        }
+    }
+    m_lastDiagnosticVideoFrameNs = nowNs;
+#endif
 }
 
 qint64 MainWindow::positionFromSlider(int sliderValue) const

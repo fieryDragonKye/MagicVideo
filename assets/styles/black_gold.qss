@@ -76,6 +76,12 @@ QLabel[role="sectionTitle"] {
     font-weight: 700;
 }
 
+QLabel[role="subsectionTitle"] {
+    color: #d8b86f;
+    font-size: 13px;
+    font-weight: 700;
+}
+
 QLabel[role="futureBadge"] {
     color: #a89c89;
     background-color: #24211b;
@@ -174,10 +180,36 @@ QSpinBox:focus {
 }
 
 QComboBox:disabled,
-QSpinBox:disabled {
+QSpinBox:disabled,
+QLineEdit:disabled {
     color: #736e66;
     background-color: #151515;
     border-color: #3c3730;
+}
+
+QFrame#exportSeparator {
+    color: #4c3b20;
+    background-color: #4c3b20;
+    border: none;
+    max-height: 1px;
+}
+
+QProgressBar {
+    min-height: 18px;
+    color: #f1dfba;
+    background-color: #101112;
+    border: 1px solid #594520;
+    border-radius: 5px;
+    text-align: center;
+}
+
+QProgressBar::chunk {
+    background: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #9f7229,
+        stop: 1 #e0b65c
+    );
+    border-radius: 4px;
 }
 
 QSlider::groove:horizontal {

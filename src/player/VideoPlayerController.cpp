@@ -20,6 +20,10 @@ VideoPlayerController::VideoPlayerController(QObject *parent)
             this, &VideoPlayerController::playbackStateChanged);
     connect(m_player, &QMediaPlayer::mediaStatusChanged,
             this, &VideoPlayerController::mediaStatusChanged);
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    connect(m_player, &QMediaPlayer::bufferProgressChanged,
+            this, &VideoPlayerController::bufferProgressChanged);
+#endif
     connect(m_player, &QMediaPlayer::errorOccurred,
             this, &VideoPlayerController::errorOccurred);
 }

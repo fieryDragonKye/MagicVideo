@@ -8,6 +8,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_AUTORCC ON)
 
+option(VIDEOMAGIC_ENABLE_PLAYBACK_DIAGNOSTICS
+    "Enable playback-only diagnostic entry points"
+    OFF
+)
+
 find_package(Qt6 6.11 REQUIRED COMPONENTS
     Core
     Gui
@@ -48,6 +53,13 @@ target_link_libraries(VideoMagic PRIVATE
     Qt6::MultimediaWidgets
     Qt6::Widgets
 )
+
+if(CMAKE_BUILD_TYPE STREQUAL "Debug"
+   OR VIDEOMAGIC_ENABLE_PLAYBACK_DIAGNOSTICS)
+    target_compile_definitions(VideoMagic PRIVATE
+        VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    )
+endif()
 
 set(VIDEOMAGIC_FFPROBE_SOURCE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg/bin/ffprobe.exe"
