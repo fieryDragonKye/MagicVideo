@@ -229,6 +229,7 @@ int runMinimalPlayback(QApplication &application, const QString &videoPath)
 #ifndef NDEBUG
 #include "export/FrameExportService.h"
 #include "export/FrameSequenceExportService.h"
+#include "export/FrameSequenceVideoService.h"
 #include "frame/FrameIndexService.h"
 #include "player/VideoPlayerController.h"
 
@@ -1437,6 +1438,178 @@ int runFrameSequenceExportVerification(QApplication &application,
     });
     return application.exec();
 }
+
+enum class SequenceVideoVerificationMode
+{
+    Normal,
+    Cancel,
+    Supersede
+};
+
+int runFrameSequenceVideoVerification(
+    QApplication &application,
+    const QString &sequenceDirectory,
+    const QString &outputFilePath,
+    SequenceVideoVerificationMode mode,
+    const QString &replacementSequenceDirectory = QString(),
+    const QString &replacementOutputFilePath = QString(),
+    const QString &ffmpegPathOverride = QString(),
+    const QString &ffprobePathOverride = QString())
+{
+    FrameSequenceVideoService service(
+        ffmpegPathOverride.isEmpty()
+            ? runtimeFfmpegPath()
+            : ffmpegPathOverride,
+        ffprobePathOverride.isEmpty()
+            ? runtimeFfprobePath()
+            : ffprobePathOverride);
+    QTimer verificationTimeout;
+    verificationTimeout.setSingleShot(true);
+    bool didRequestStopOrReplacement = false;
+    bool isFinished = false;
+
+    const auto finish = [&](int exitCode,
+                            const QString &result,
+                            const QString &message = QString()) {
+        if (isFinished) {
+            return;
+        }
+        isFinished = true;
+        verificationTimeout.stop();
+        QTextStream output(exitCode == 0 ? stdout : stderr);
+        output << "FRAME_SEQUENCE_VIDEO_RESULT=" << result << '\n';
+        if (!message.isEmpty()) {
+            output << "ERROR=" << message << '\n';
+        }
+        output.flush();
+        application.exit(exitCode);
+    };
+
+    QObject::connect(
+        &service,
+        &FrameSequenceVideoService::videoCreationStarted,
+        &application,
+        [&](const QString &inputDirectory,
+            const QString &outputPath,
+            qint64 totalFrames,
+            qint64 totalDurationUs) {
+            QTextStream output(stdout);
+            output << "FRAME_SEQUENCE_VIDEO_STARTED=1\n"
+                   << "SEQUENCE_DIRECTORY=" << inputDirectory << '\n'
+                   << "OUTPUT_FILE=" << outputPath << '\n'
+                   << "EXPECTED_FRAME_COUNT=" << totalFrames << '\n'
+                   << "EXPECTED_DURATION_US=" << totalDurationUs << '\n';
+            output.flush();
+
+            if (didRequestStopOrReplacement) {
+                return;
+            }
+            if (mode == SequenceVideoVerificationMode::Cancel) {
+                didRequestStopOrReplacement = true;
+                QTimer::singleShot(0, &service, [&service]() {
+                    service.cancel();
+                });
+            } else if (mode
+                       == SequenceVideoVerificationMode::Supersede) {
+                didRequestStopOrReplacement = true;
+                QTimer::singleShot(
+                    0,
+                    &service,
+                    [&service,
+                     replacementSequenceDirectory,
+                     replacementOutputFilePath]() {
+                    service.createVideo(replacementSequenceDirectory,
+                                        replacementOutputFilePath);
+                });
+            }
+        });
+    QObject::connect(
+        &service,
+        &FrameSequenceVideoService::videoCreationProgress,
+        &application,
+        [](qint64 encodedFrames,
+           qint64 totalFrames,
+           qint64 outputTimeUs,
+           qint64 totalDurationUs) {
+            QTextStream output(stdout);
+            output << "FRAME_SEQUENCE_VIDEO_PROGRESS="
+                   << encodedFrames << '/' << totalFrames
+                   << " OUTPUT_TIME_US=" << outputTimeUs
+                   << " TOTAL_DURATION_US=" << totalDurationUs << '\n';
+            output.flush();
+        });
+    QObject::connect(
+        &service,
+        &FrameSequenceVideoService::videoCreationSucceeded,
+        &application,
+        [&](const QString &inputDirectory,
+            const QString &outputPath,
+            qint64 totalFrames,
+            qint64 expectedDurationUs,
+            qint64 actualDurationUs) {
+            if (mode == SequenceVideoVerificationMode::Cancel) {
+                finish(3,
+                       QStringLiteral("unexpected-success"),
+                       QStringLiteral("Canceled task unexpectedly succeeded."));
+                return;
+            }
+            if (mode == SequenceVideoVerificationMode::Supersede
+                && QFileInfo(outputPath).absoluteFilePath()
+                    != QFileInfo(replacementOutputFilePath)
+                           .absoluteFilePath()) {
+                finish(3,
+                       QStringLiteral("unexpected-old-success"),
+                       QStringLiteral("Superseded task updated the result."));
+                return;
+            }
+
+            QTextStream output(stdout);
+            output << "SEQUENCE_DIRECTORY=" << inputDirectory << '\n'
+                   << "OUTPUT_FILE=" << outputPath << '\n'
+                   << "ACTUAL_FRAME_COUNT=" << totalFrames << '\n'
+                   << "EXPECTED_DURATION_US=" << expectedDurationUs << '\n'
+                   << "ACTUAL_DURATION_US=" << actualDurationUs << '\n';
+            output.flush();
+            finish(0, QStringLiteral("success"));
+        });
+    QObject::connect(
+        &service,
+        &FrameSequenceVideoService::videoCreationFailed,
+        &application,
+        [&](const QString &,
+            const QString &,
+            const QString &message) {
+            finish(1, QStringLiteral("failure"), message);
+        });
+    QObject::connect(
+        &service,
+        &FrameSequenceVideoService::videoCreationCanceled,
+        &application,
+        [&](const QString &, const QString &) {
+            if (mode == SequenceVideoVerificationMode::Cancel) {
+                finish(0, QStringLiteral("canceled-as-expected"));
+            } else {
+                finish(2,
+                       QStringLiteral("unexpected-cancel"),
+                       QStringLiteral("Video creation was canceled."));
+            }
+        });
+    QObject::connect(&verificationTimeout,
+                     &QTimer::timeout,
+                     &application,
+                     [&]() {
+        service.cancel();
+        finish(4,
+               QStringLiteral("timeout"),
+               QStringLiteral("Video verification timed out."));
+    });
+
+    verificationTimeout.start(300000);
+    QTimer::singleShot(0, &service, [&]() {
+        service.createVideo(sequenceDirectory, outputFilePath);
+    });
+    return application.exec();
+}
 }
 #endif
 
@@ -1561,6 +1734,97 @@ int main(int argc, char *argv[])
             startUiFrame,
             endUiFrame,
             arguments.at(verifyFrameSequenceExport + 4));
+    }
+
+    const int verifyFrameSequenceVideo = arguments.indexOf(
+        QStringLiteral("--verify-frame-sequence-video"));
+    if (verifyFrameSequenceVideo >= 0) {
+        if (verifyFrameSequenceVideo + 2 >= arguments.size()) {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-frame-sequence-video "
+                           "<sequence directory> <output MP4>\n";
+            errorOutput.flush();
+            return 2;
+        }
+        return runFrameSequenceVideoVerification(
+            application,
+            arguments.at(verifyFrameSequenceVideo + 1),
+            arguments.at(verifyFrameSequenceVideo + 2),
+            SequenceVideoVerificationMode::Normal);
+    }
+
+    const int verifyFrameSequenceVideoCancel = arguments.indexOf(
+        QStringLiteral("--verify-frame-sequence-video-cancel"));
+    if (verifyFrameSequenceVideoCancel >= 0) {
+        if (verifyFrameSequenceVideoCancel + 2 >= arguments.size()) {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-frame-sequence-video-cancel "
+                           "<sequence directory> <output MP4>\n";
+            errorOutput.flush();
+            return 2;
+        }
+        return runFrameSequenceVideoVerification(
+            application,
+            arguments.at(verifyFrameSequenceVideoCancel + 1),
+            arguments.at(verifyFrameSequenceVideoCancel + 2),
+            SequenceVideoVerificationMode::Cancel);
+    }
+
+    const int verifyFrameSequenceVideoSupersede = arguments.indexOf(
+        QStringLiteral("--verify-frame-sequence-video-supersede"));
+    if (verifyFrameSequenceVideoSupersede >= 0) {
+        if (verifyFrameSequenceVideoSupersede + 4 >= arguments.size()) {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-frame-sequence-video-supersede "
+                           "<first directory> <first MP4> "
+                           "<replacement directory> <replacement MP4>\n";
+            errorOutput.flush();
+            return 2;
+        }
+        return runFrameSequenceVideoVerification(
+            application,
+            arguments.at(verifyFrameSequenceVideoSupersede + 1),
+            arguments.at(verifyFrameSequenceVideoSupersede + 2),
+            SequenceVideoVerificationMode::Supersede,
+            arguments.at(verifyFrameSequenceVideoSupersede + 3),
+            arguments.at(verifyFrameSequenceVideoSupersede + 4));
+    }
+
+    const int verifyFrameSequenceVideoInvalidFfmpeg = arguments.indexOf(
+        QStringLiteral("--verify-frame-sequence-video-invalid-ffmpeg"));
+    if (verifyFrameSequenceVideoInvalidFfmpeg >= 0) {
+        if (verifyFrameSequenceVideoInvalidFfmpeg + 2
+            >= arguments.size()) {
+            return 2;
+        }
+        return runFrameSequenceVideoVerification(
+            application,
+            arguments.at(verifyFrameSequenceVideoInvalidFfmpeg + 1),
+            arguments.at(verifyFrameSequenceVideoInvalidFfmpeg + 2),
+            SequenceVideoVerificationMode::Normal,
+            QString(),
+            QString(),
+            QDir(QCoreApplication::applicationDirPath()).filePath(
+                QStringLiteral("tools/ffmpeg/bin/missing-ffmpeg.exe")));
+    }
+
+    const int verifyFrameSequenceVideoInvalidFfprobe = arguments.indexOf(
+        QStringLiteral("--verify-frame-sequence-video-invalid-ffprobe"));
+    if (verifyFrameSequenceVideoInvalidFfprobe >= 0) {
+        if (verifyFrameSequenceVideoInvalidFfprobe + 2
+            >= arguments.size()) {
+            return 2;
+        }
+        return runFrameSequenceVideoVerification(
+            application,
+            arguments.at(verifyFrameSequenceVideoInvalidFfprobe + 1),
+            arguments.at(verifyFrameSequenceVideoInvalidFfprobe + 2),
+            SequenceVideoVerificationMode::Normal,
+            QString(),
+            QString(),
+            QString(),
+            QDir(QCoreApplication::applicationDirPath()).filePath(
+                QStringLiteral("tools/ffmpeg/bin/missing-ffprobe.exe")));
     }
 #endif
 
