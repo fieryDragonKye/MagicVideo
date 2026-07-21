@@ -39,6 +39,8 @@ qt_add_executable(VideoMagic WIN32
     src/media/MediaProbeService.h
     src/player/VideoPlayerController.cpp
     src/player/VideoPlayerController.h
+    src/transcode/VideoTranscodeService.cpp
+    src/transcode/VideoTranscodeService.h
     src/ui/MainWindow.cpp
     src/ui/MainWindow.h
     resources/resources.qrc

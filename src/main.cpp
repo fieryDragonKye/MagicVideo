@@ -232,6 +232,7 @@ int runMinimalPlayback(QApplication &application, const QString &videoPath)
 #include "export/FrameSequenceVideoService.h"
 #include "frame/FrameIndexService.h"
 #include "player/VideoPlayerController.h"
+#include "transcode/VideoTranscodeService.h"
 
 namespace
 {
@@ -1610,6 +1611,234 @@ int runFrameSequenceVideoVerification(
     });
     return application.exec();
 }
+
+enum class TranscodeVerificationMode
+{
+    Normal,
+    Cancel,
+    Supersede
+};
+
+bool parseTranscodeFrameRate(const QString &text, double *frameRate)
+{
+    const QString normalized = text.trimmed().toLower();
+    if (normalized == QStringLiteral("nan")) {
+        *frameRate = std::numeric_limits<double>::quiet_NaN();
+        return true;
+    }
+    if (normalized == QStringLiteral("inf")
+        || normalized == QStringLiteral("infinity")) {
+        *frameRate = std::numeric_limits<double>::infinity();
+        return true;
+    }
+
+    bool isValid = false;
+    const double parsedFrameRate = text.toDouble(&isValid);
+    if (!isValid) {
+        return false;
+    }
+    *frameRate = parsedFrameRate;
+    return true;
+}
+
+bool readTranscodeRequest(const QStringList &arguments,
+                          int firstArgumentIndex,
+                          VideoTranscodeRequest *request)
+{
+    if (firstArgumentIndex + 4 >= arguments.size()) {
+        return false;
+    }
+
+    bool isWidthValid = false;
+    bool isHeightValid = false;
+    request->inputFilePath = arguments.at(firstArgumentIndex);
+    request->outputFilePath = arguments.at(firstArgumentIndex + 1);
+    request->targetWidth = arguments.at(firstArgumentIndex + 2).toInt(
+        &isWidthValid);
+    request->targetHeight = arguments.at(firstArgumentIndex + 3).toInt(
+        &isHeightValid);
+    return isWidthValid
+        && isHeightValid
+        && parseTranscodeFrameRate(arguments.at(firstArgumentIndex + 4),
+                                   &request->targetFrameRate);
+}
+
+int runVideoTranscodeVerification(
+    QApplication &application,
+    const VideoTranscodeRequest &request,
+    TranscodeVerificationMode mode,
+    const VideoTranscodeRequest &replacementRequest = {},
+    const QString &ffmpegPathOverride = QString(),
+    const QString &ffprobePathOverride = QString())
+{
+    VideoTranscodeService service(
+        ffmpegPathOverride.isEmpty()
+            ? runtimeFfmpegPath()
+            : ffmpegPathOverride,
+        ffprobePathOverride.isEmpty()
+            ? runtimeFfprobePath()
+            : ffprobePathOverride);
+    QTimer verificationTimeout;
+    verificationTimeout.setSingleShot(true);
+    bool didRequestStopOrReplacement = false;
+    bool isFinished = false;
+
+    const auto finish = [&](int exitCode,
+                            const QString &result,
+                            const QString &message = QString()) {
+        if (isFinished) {
+            return;
+        }
+        isFinished = true;
+        verificationTimeout.stop();
+        QTextStream output(exitCode == 0 ? stdout : stderr);
+        output << "VIDEO_TRANSCODE_RESULT=" << result << '\n';
+        if (!message.isEmpty()) {
+            output << "ERROR=" << message << '\n';
+        }
+        output.flush();
+        application.exit(exitCode);
+    };
+
+    QObject::connect(
+        &service,
+        &VideoTranscodeService::transcodeStarted,
+        &application,
+        [&](const VideoTranscodeRequest &startedRequest,
+            qint64 totalDurationUs,
+            bool isUpscaling) {
+            QTextStream output(stdout);
+            output << "VIDEO_TRANSCODE_STARTED=1\n"
+                   << "INPUT_FILE=" << startedRequest.inputFilePath << '\n'
+                   << "OUTPUT_FILE=" << startedRequest.outputFilePath << '\n'
+                   << "TOTAL_DURATION_US=" << totalDurationUs << '\n'
+                   << "IS_UPSCALING="
+                   << (isUpscaling ? "true" : "false") << '\n';
+            output.flush();
+
+            if (didRequestStopOrReplacement) {
+                return;
+            }
+            if (mode == TranscodeVerificationMode::Cancel) {
+                didRequestStopOrReplacement = true;
+                QTimer::singleShot(0, &service, [&service]() {
+                    service.cancel();
+                });
+            } else if (mode == TranscodeVerificationMode::Supersede) {
+                didRequestStopOrReplacement = true;
+                QTimer::singleShot(
+                    0,
+                    &service,
+                    [&service, replacementRequest]() {
+                    service.transcode(replacementRequest);
+                });
+            }
+        });
+    QObject::connect(
+        &service,
+        &VideoTranscodeService::transcodeProgress,
+        &application,
+        [](qint64 processedFrames,
+           qint64 outputTimeUs,
+           qint64 totalDurationUs) {
+            QTextStream output(stdout);
+            output << "VIDEO_TRANSCODE_PROGRESS_FRAME=" << processedFrames
+                   << " OUTPUT_TIME_US=" << outputTimeUs
+                   << " TOTAL_DURATION_US=" << totalDurationUs << '\n';
+            output.flush();
+        });
+    QObject::connect(
+        &service,
+        &VideoTranscodeService::transcodeSucceeded,
+        &application,
+        [&](const VideoTranscodeRequest &finishedRequest,
+            const VideoTranscodeResult &result) {
+            if (mode == TranscodeVerificationMode::Cancel) {
+                finish(3,
+                       QStringLiteral("unexpected-success"),
+                       QStringLiteral("Canceled transcode unexpectedly succeeded."));
+                return;
+            }
+            if (mode == TranscodeVerificationMode::Supersede
+                && QString::compare(
+                       QDir::cleanPath(
+                           QFileInfo(finishedRequest.outputFilePath)
+                               .absoluteFilePath()),
+                       QDir::cleanPath(
+                           QFileInfo(replacementRequest.outputFilePath)
+                               .absoluteFilePath()),
+                       Qt::CaseInsensitive) != 0) {
+                finish(3,
+                       QStringLiteral("unexpected-old-success"),
+                       QStringLiteral("Superseded transcode updated the result."));
+                return;
+            }
+
+            QTextStream output(stdout);
+            output << "INPUT_FILE=" << result.inputFilePath << '\n'
+                   << "OUTPUT_FILE=" << result.outputFilePath << '\n'
+                   << "CONTAINER=" << result.containerFormat << '\n'
+                   << "INPUT_SIZE=" << result.inputWidth << 'x'
+                   << result.inputHeight << '\n'
+                   << "OUTPUT_SIZE=" << result.outputWidth << 'x'
+                   << result.outputHeight << '\n'
+                   << "OUTPUT_FRAME_RATE="
+                   << QString::number(result.outputFrameRate, 'g', 12)
+                   << '\n'
+                   << "INPUT_DURATION_US=" << result.inputDurationUs << '\n'
+                   << "OUTPUT_DURATION_US=" << result.outputDurationUs << '\n'
+                   << "VIDEO_DURATION_US=" << result.videoDurationUs << '\n'
+                   << "AUDIO_DURATION_US=" << result.audioDurationUs << '\n'
+                   << "OUTPUT_FRAME_COUNT=" << result.outputFrameCount << '\n'
+                   << "INPUT_HAS_AUDIO="
+                   << (result.inputHasAudio ? "true" : "false") << '\n'
+                   << "OUTPUT_HAS_AUDIO="
+                   << (result.outputHasAudio ? "true" : "false") << '\n'
+                   << "IS_UPSCALING="
+                   << (result.isUpscaling ? "true" : "false") << '\n'
+                   << "INPUT_LIKELY_VFR="
+                   << (result.inputLikelyVfr ? "true" : "false") << '\n'
+                   << "OUTPUT_LIKELY_VFR="
+                   << (result.outputLikelyVfr ? "true" : "false") << '\n';
+            output.flush();
+            finish(0, QStringLiteral("success"));
+        });
+    QObject::connect(
+        &service,
+        &VideoTranscodeService::transcodeFailed,
+        &application,
+        [&](const VideoTranscodeRequest &, const QString &message) {
+            finish(1, QStringLiteral("failure"), message);
+        });
+    QObject::connect(
+        &service,
+        &VideoTranscodeService::transcodeCanceled,
+        &application,
+        [&](const VideoTranscodeRequest &) {
+            if (mode == TranscodeVerificationMode::Cancel) {
+                finish(0, QStringLiteral("canceled-as-expected"));
+            } else {
+                finish(2,
+                       QStringLiteral("unexpected-cancel"),
+                       QStringLiteral("Transcode was canceled."));
+            }
+        });
+    QObject::connect(&verificationTimeout,
+                     &QTimer::timeout,
+                     &application,
+                     [&]() {
+        service.cancel();
+        finish(4,
+               QStringLiteral("timeout"),
+               QStringLiteral("Transcode verification timed out."));
+    });
+
+    verificationTimeout.start(300000);
+    QTimer::singleShot(0, &service, [&service, request]() {
+        service.transcode(request);
+    });
+    return application.exec();
+}
 }
 #endif
 
@@ -1822,6 +2051,105 @@ int main(int argc, char *argv[])
             SequenceVideoVerificationMode::Normal,
             QString(),
             QString(),
+            QString(),
+            QDir(QCoreApplication::applicationDirPath()).filePath(
+                QStringLiteral("tools/ffmpeg/bin/missing-ffprobe.exe")));
+    }
+
+    const int verifyVideoTranscode = arguments.indexOf(
+        QStringLiteral("--verify-video-transcode"));
+    if (verifyVideoTranscode >= 0) {
+        VideoTranscodeRequest request;
+        if (!readTranscodeRequest(arguments,
+                                  verifyVideoTranscode + 1,
+                                  &request)) {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-video-transcode "
+                           "<input> <output> <width> <height> <fps>\n";
+            errorOutput.flush();
+            return 2;
+        }
+        return runVideoTranscodeVerification(
+            application,
+            request,
+            TranscodeVerificationMode::Normal);
+    }
+
+    const int verifyVideoTranscodeCancel = arguments.indexOf(
+        QStringLiteral("--verify-video-transcode-cancel"));
+    if (verifyVideoTranscodeCancel >= 0) {
+        VideoTranscodeRequest request;
+        if (!readTranscodeRequest(arguments,
+                                  verifyVideoTranscodeCancel + 1,
+                                  &request)) {
+            return 2;
+        }
+        return runVideoTranscodeVerification(
+            application,
+            request,
+            TranscodeVerificationMode::Cancel);
+    }
+
+    const int verifyVideoTranscodeSupersede = arguments.indexOf(
+        QStringLiteral("--verify-video-transcode-supersede"));
+    if (verifyVideoTranscodeSupersede >= 0) {
+        if (verifyVideoTranscodeSupersede + 4 >= arguments.size()) {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-video-transcode-supersede "
+                           "<first input> <first output> "
+                           "<replacement input> <replacement output>\n";
+            errorOutput.flush();
+            return 2;
+        }
+        VideoTranscodeRequest firstRequest;
+        firstRequest.inputFilePath = arguments.at(
+            verifyVideoTranscodeSupersede + 1);
+        firstRequest.outputFilePath = arguments.at(
+            verifyVideoTranscodeSupersede + 2);
+        VideoTranscodeRequest replacementRequest;
+        replacementRequest.inputFilePath = arguments.at(
+            verifyVideoTranscodeSupersede + 3);
+        replacementRequest.outputFilePath = arguments.at(
+            verifyVideoTranscodeSupersede + 4);
+        return runVideoTranscodeVerification(
+            application,
+            firstRequest,
+            TranscodeVerificationMode::Supersede,
+            replacementRequest);
+    }
+
+    const int verifyVideoTranscodeInvalidFfmpeg = arguments.indexOf(
+        QStringLiteral("--verify-video-transcode-invalid-ffmpeg"));
+    if (verifyVideoTranscodeInvalidFfmpeg >= 0) {
+        VideoTranscodeRequest request;
+        if (!readTranscodeRequest(arguments,
+                                  verifyVideoTranscodeInvalidFfmpeg + 1,
+                                  &request)) {
+            return 2;
+        }
+        return runVideoTranscodeVerification(
+            application,
+            request,
+            TranscodeVerificationMode::Normal,
+            {},
+            QDir(QCoreApplication::applicationDirPath()).filePath(
+                QStringLiteral("tools/ffmpeg/bin/missing-ffmpeg.exe")));
+    }
+
+    const int verifyVideoTranscodeInvalidFfprobe = arguments.indexOf(
+        QStringLiteral("--verify-video-transcode-invalid-ffprobe"));
+    if (verifyVideoTranscodeInvalidFfprobe >= 0) {
+        VideoTranscodeRequest request;
+        if (!readTranscodeRequest(arguments,
+                                  verifyVideoTranscodeInvalidFfprobe + 1,
+                                  &request)) {
+            return 2;
+        }
+        return runVideoTranscodeVerification(
+            application,
+            request,
+            TranscodeVerificationMode::Normal,
+            {},
             QString(),
             QDir(QCoreApplication::applicationDirPath()).filePath(
                 QStringLiteral("tools/ffmpeg/bin/missing-ffprobe.exe")));

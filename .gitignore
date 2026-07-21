@@ -68,3 +68,6 @@ tests/frame_export/output/
 # 帧序列导出验证输出
 tests/frame_sequence/output/
 tests/frame_sequence/video_output/
+
+# 通用视频转码验证输出和故障夹具
+tests/transcode/output/
