@@ -99,6 +99,11 @@ QLabel[role="value"] {
     color: #f0ddba;
 }
 
+QLabel[role="fieldLabel"],
+QLabel#framePositionLabel {
+    color: #ddd4c4;
+}
+
 QLabel#timeLabel {
     color: #f2dfb6;
     font-family: Consolas;
@@ -188,6 +193,46 @@ QLineEdit:disabled {
     color: #736e66;
     background-color: #151515;
     border-color: #3c3730;
+}
+
+QComboBox QAbstractItemView {
+    color: #eee6d6;
+    background-color: #111213;
+    border: 1px solid #8b6727;
+    outline: 0;
+    selection-color: #fff7e5;
+    selection-background-color: #9b7128;
+}
+
+QComboBox QAbstractItemView::item {
+    min-height: 28px;
+    color: #eee6d6;
+    background-color: #111213;
+    padding: 2px 8px;
+}
+
+QComboBox QAbstractItemView::item:hover {
+    color: #fff3d2;
+    background-color: #382d1b;
+}
+
+QComboBox QAbstractItemView::item:selected {
+    color: #fff7e5;
+    background-color: #9b7128;
+}
+
+QComboBox QAbstractItemView::item:disabled,
+QComboBox QAbstractItemView:disabled {
+    color: #817b72;
+    background-color: #181818;
+}
+
+QFrame#videoTranscodeCard > QLabel {
+    color: #d9d2c5;
+}
+
+QFrame#videoTranscodeCard > QLabel[role="muted"] {
+    color: #938b80;
 }
 
 QFrame#exportSeparator {

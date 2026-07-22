@@ -7,12 +7,16 @@
 #include "media/MediaProbeService.h"
 #include "player/VideoPlayerController.h"
 
+#include <QAbstractItemView>
+#include <QAbstractSpinBox>
 #include <QApplication>
+#include <QColor>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -22,10 +26,13 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QIntValidator>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPalette>
 #include <QProgressBar>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
@@ -37,9 +44,12 @@
 #include <QSlider>
 #include <QSplitter>
 #include <QStringList>
+#include <QTextEdit>
 #include <QTextStream>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QVideoFrame>
+#include <QVideoFrameFormat>
 #include <QVideoWidget>
 #include <QVideoSink>
 #include <QWidget>
@@ -50,12 +60,14 @@
 #include <cstdio>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace
 {
 constexpr int kProgressMaximum = 10000;
 constexpr int kDefaultVolume = 100;
 constexpr int kFrameSeekTimeoutMs = 1000;
+constexpr int kFrameStepHoldThresholdMs = 300;
 constexpr qint64 kLargeSequenceExportThreshold = 500;
 
 QString runtimeFfprobePath()
@@ -133,13 +145,20 @@ MainWindow::MainWindow(QWidget *parent)
                                     runtimeFfprobePath(),
                                     this))
     , m_frameSeekTimeoutTimer(new QTimer(this))
+    , m_frameStepHoldTimer(new QTimer(this))
 {
     m_frameSeekTimeoutTimer->setSingleShot(true);
     connect(m_frameSeekTimeoutTimer,
             &QTimer::timeout,
             this,
             &MainWindow::handleFrameSeekTimeout);
+    m_frameStepHoldTimer->setSingleShot(true);
+    connect(m_frameStepHoldTimer,
+            &QTimer::timeout,
+            this,
+            &MainWindow::handleFrameStepHoldTimeout);
     setupUi();
+    installFrameStepEventFilters();
     m_isStyleLoaded = loadStyleSheet();
     setupIcons();
     connectUi();
@@ -152,6 +171,7 @@ MainWindow::MainWindow(QWidget *parent)
     connectVideoTranscodeService();
 
     m_playerController->setVideoOutput(m_videoWidget);
+    QTimer::singleShot(0, this, [this]() { connectVideoFrameSink(); });
     m_playerController->setVolume(m_volumeSlider->value());
     resetMediaInfo();
     resetFrameIndex();
@@ -165,10 +185,13 @@ MainWindow::MainWindow(QWidget *parent)
     setupMediaUiVerification();
     setupFrameSequenceVideoUiVerification();
     setupVideoTranscodeUiVerification();
+    setupFrameStepKeyVerification();
+    setupFrameDeliveryVerification();
 }
 
 MainWindow::~MainWindow()
 {
+    resetFrameSeekRequest();
     m_videoTranscodeService->cancel();
     m_frameSequenceVideoService->cancel();
     m_frameSequenceExportService->cancel();
@@ -176,8 +199,96 @@ MainWindow::~MainWindow()
     m_frameIndexService->cancel();
 }
 
+bool MainWindow::event(QEvent *event)
+{
+    if (event->type() == QEvent::WindowDeactivate
+        || event->type() == QEvent::Hide
+        || event->type() == QEvent::Close) {
+        resetFrameSeekRequest();
+    }
+    if ((event->type() == QEvent::KeyPress
+         || event->type() == QEvent::KeyRelease)
+        && eventFilter(this, event)) {
+        return true;
+    }
+    return QMainWindow::event(event);
+}
+
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() != QEvent::KeyPress
+        && event->type() != QEvent::KeyRelease) {
+        return QMainWindow::eventFilter(watched, event);
+    }
+
+    auto *keyEvent = static_cast<QKeyEvent *>(event);
+    FrameStepDirection direction = FrameStepDirection::None;
+    if (keyEvent->key() == Qt::Key_D) {
+        direction = FrameStepDirection::Backward;
+    } else if (keyEvent->key() == Qt::Key_F) {
+        direction = FrameStepDirection::Forward;
+    } else {
+        return QMainWindow::eventFilter(watched, event);
+    }
+
+    auto *watchedWidget = qobject_cast<QWidget *>(watched);
+    if (!watchedWidget
+        || (watchedWidget != this && !isAncestorOf(watchedWidget))) {
+        return QMainWindow::eventFilter(watched, event);
+    }
+
+    const bool isKeyRelease = event->type() == QEvent::KeyRelease;
+    if (isKeyRelease && !keyEvent->isAutoRepeat()) {
+        handleFrameStepKeyReleased(direction);
+    }
+
+    if (QApplication::activeWindow() != this
+        || QApplication::activeModalWidget()) {
+        resetFrameSeekRequest();
+        return QMainWindow::eventFilter(watched, event);
+    }
+
+    bool hasEditableFocus = false;
+    for (QWidget *focusWidget = QApplication::focusWidget();
+         focusWidget && focusWidget != this;
+         focusWidget = focusWidget->parentWidget()) {
+        if (qobject_cast<QLineEdit *>(focusWidget)
+            || qobject_cast<QTextEdit *>(focusWidget)
+            || qobject_cast<QPlainTextEdit *>(focusWidget)
+            || qobject_cast<QAbstractSpinBox *>(focusWidget)) {
+            hasEditableFocus = true;
+            break;
+        }
+        auto *comboBox = qobject_cast<QComboBox *>(focusWidget);
+        if (comboBox && comboBox->isEditable()) {
+            hasEditableFocus = true;
+            break;
+        }
+    }
+    if (hasEditableFocus || keyEvent->modifiers() != Qt::NoModifier) {
+        return QMainWindow::eventFilter(watched, event);
+    }
+
+    if (keyEvent->isAutoRepeat()) {
+        return true;
+    }
+    if (!isKeyRelease) {
+        handleFrameStepKeyPressed(direction);
+    }
+    return true;
+}
+
+void MainWindow::installFrameStepEventFilters()
+{
+    const QList<QWidget *> childWidgets = findChildren<QWidget *>();
+    for (QWidget *childWidget : childWidgets) {
+        childWidget->installEventFilter(this);
+    }
+}
+
 void MainWindow::openVideo()
 {
+    resetFrameSeekRequest();
     if (m_isCreatingSequenceVideo
         || m_frameSequenceVideoService->isRunning()
         || m_isTranscoding
@@ -215,6 +326,10 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
     }
 
     const QString absolutePath = videoFile.absoluteFilePath();
+    ++m_mediaGeneration;
+    if (m_mediaGeneration == 0) {
+        ++m_mediaGeneration;
+    }
     m_frameSequenceExportService->cancel();
     resetFrameSequenceExport();
     m_frameExportService->cancel();
@@ -248,6 +363,7 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
 
 void MainWindow::playVideo()
 {
+    resetFrameSeekRequest();
     if (!m_hasMedia
         || m_isFrameSeekPending
         || m_isSequenceExporting
@@ -313,25 +429,12 @@ void MainWindow::seekToEnteredFrame()
 
 void MainWindow::seekToPreviousFrame()
 {
-    const qint64 internalFrameIndex = frameSeekReferenceInternalIndex();
-    if (internalFrameIndex <= 0) {
-        return;
-    }
-
-    seekToUiFrame(toUiFrameNumber(internalFrameIndex - 1));
+    stepFrameByDirection(FrameStepDirection::Backward);
 }
 
 void MainWindow::seekToNextFrame()
 {
-    const qint64 internalFrameIndex = frameSeekReferenceInternalIndex();
-    const qint64 lastInternalFrameIndex =
-        static_cast<qint64>(m_frameIndex.frameTimesUs.size()) - 1;
-    if (internalFrameIndex < 0
-        || internalFrameIndex >= lastInternalFrameIndex) {
-        return;
-    }
-
-    seekToUiFrame(toUiFrameNumber(internalFrameIndex + 1));
+    stepFrameByDirection(FrameStepDirection::Forward);
 }
 
 void MainWindow::exportCurrentFrame()
@@ -357,6 +460,7 @@ void MainWindow::exportCurrentFrame()
         return;
     }
 
+    resetFrameSeekRequest();
     const QString pngFilter = tr("PNG 图片 (*.png)");
     const QString jpegFilter = tr("JPEG 图片 (*.jpg *.jpeg)");
     QString selectedFilter = pngFilter;
@@ -485,6 +589,7 @@ void MainWindow::selectFrameSequenceVideoDirectory()
         return;
     }
 
+    resetFrameSeekRequest();
     QString initialDirectory = m_selectedSequenceVideoDirectory;
     if (initialDirectory.isEmpty() && !m_currentVideoPath.isEmpty()) {
         initialDirectory = QFileInfo(m_currentVideoPath).absolutePath();
@@ -515,6 +620,7 @@ void MainWindow::selectFrameSequenceVideoOutput()
         return;
     }
 
+    resetFrameSeekRequest();
     QString outputPath = QFileDialog::getSaveFileName(
         this,
         tr("选择无声MP4输出路径"),
@@ -634,6 +740,7 @@ void MainWindow::selectTranscodeOutput()
         return;
     }
 
+    resetFrameSeekRequest();
     const QString suffix = transcodeOutputSuffix();
     const QString filter = suffix == QStringLiteral("mp4")
         ? tr("MP4 视频 (*.mp4)")
@@ -697,6 +804,7 @@ void MainWindow::startVideoTranscode()
         return;
     }
 
+    resetFrameSeekRequest();
     setVideoTranscodeStatus(tr("正在检查输入视频和输出设置……"));
     VideoTranscodeRequest request;
     QString errorMessage;
@@ -804,7 +912,8 @@ void MainWindow::handleTranscodeFrameRateChanged()
 
 void MainWindow::handleMuteToggled(bool muted)
 {
-    m_playerController->setMuted(muted);
+    m_playerController->setMuted(
+        m_isFrameSeekAudioSuppressed ? true : muted);
     m_muteButton->setText(muted ? tr("取消静音") : tr("静音"));
     m_muteButton->setIcon(loadIcon(
         muted ? QStringLiteral(":/icons/mute.svg")
@@ -882,18 +991,79 @@ void MainWindow::handlePositionChanged(qint64 position)
 
     m_progressSlider->setValue(sliderFromPosition(m_position));
     updateTimeLabel(m_position);
-    updateCurrentFrame(m_position);
-    if (m_isFrameSeekPending
-        && m_currentUiFrameNumber == m_activeSeekUiFrameNumber) {
-        logPlaybackDiagnostic(
-            QStringLiteral(
-                "FRAME_SEEK_COMPLETE target_ui=%1 actual_ms=%2 mapped_ui=%3 %4")
-                .arg(m_activeSeekUiFrameNumber)
-                .arg(m_position)
-                .arg(m_currentUiFrameNumber)
-                .arg(playbackDiagnosticTaskState()));
-        finishFrameSeekRequest();
+    if (!m_isFrameSeekPending) {
+        updateCurrentFrame(m_position);
+        return;
     }
+
+    const qint64 safePosition = qBound<qint64>(
+        0,
+        m_position,
+        std::numeric_limits<qint64>::max() / 1000);
+    const qint64 mappedInternalFrame = findInternalFrameAtTime(
+        m_frameIndex, safePosition * 1000);
+    if (toUiFrameNumber(mappedInternalFrame)
+        == m_activeSeekUiFrameNumber) {
+        m_hasFrameSeekPositionReached = true;
+    }
+    tryFinishFrameSeekRequest();
+}
+
+void MainWindow::handleVideoFrameChanged(const QVideoFrame &frame)
+{
+    recordVideoFrameTiming();
+    if (!frame.isValid()) {
+        return;
+    }
+
+    ++m_videoFrameSerial;
+    if (!m_isFrameSeekPending
+        || m_activeFrameSeekRequestId == 0
+        || m_activeSeekVideoPath != m_currentVideoPath
+        || m_activeSeekMediaGeneration != m_mediaGeneration
+        || m_videoFrameSerial <= m_activeSeekFirstVideoFrameSerial) {
+        return;
+    }
+
+    const quint64 requestId = m_activeFrameSeekRequestId;
+    const QString requestVideoPath = m_activeSeekVideoPath;
+    const qint64 targetUiFrameNumber = m_activeSeekUiFrameNumber;
+    const qint64 startTimeUs = frame.startTime();
+    qint64 actualInternalFrameIndex = -1;
+    qint64 normalizedTimeUs = -1;
+    if (startTimeUs < 0
+        || !mapVideoFrameTimestamp(startTimeUs,
+                                   targetUiFrameNumber,
+                                   &actualInternalFrameIndex,
+                                   &normalizedTimeUs)
+        || requestId != m_activeFrameSeekRequestId
+        || requestVideoPath != m_currentVideoPath) {
+        return;
+    }
+
+    const qint64 actualUiFrameNumber = toUiFrameNumber(
+        actualInternalFrameIndex);
+    updateCurrentFrameFromInternalIndex(actualInternalFrameIndex);
+    m_activeSeekDeliveredStartTimeUs = startTimeUs;
+    m_activeSeekDeliveredNormalizedTimeUs = normalizedTimeUs;
+    m_activeSeekDeliveredUiFrameNumber = actualUiFrameNumber;
+    m_hasFrameSeekTargetFrameDelivered =
+        actualUiFrameNumber == targetUiFrameNumber;
+    if (m_hasFrameSeekTargetFrameDelivered
+        && m_isFrameSeekDecodePulse) {
+        stopFrameSeekDecodePulse();
+    }
+    logPlaybackDiagnostic(
+        QStringLiteral(
+            "FRAME_SEEK_VIDEO_DELIVERED request=%1 target_ui=%2 "
+            "actual_ui=%3 start_us=%4 normalized_us=%5 position_ms=%6")
+            .arg(requestId)
+            .arg(targetUiFrameNumber)
+            .arg(actualUiFrameNumber)
+            .arg(startTimeUs)
+            .arg(normalizedTimeUs)
+            .arg(m_position));
+    tryFinishFrameSeekRequest();
 }
 
 void MainWindow::handleDurationChanged(qint64 duration)
@@ -913,7 +1083,26 @@ void MainWindow::handleDurationChanged(qint64 duration)
 
 void MainWindow::handlePlaybackStateChanged(QMediaPlayer::PlaybackState state)
 {
+    const bool isInternalDecodePulseTransition = m_isFrameSeekPending
+        && m_isFrameSeekDecodePulse
+        && (state == QMediaPlayer::PlayingState
+            || state == QMediaPlayer::PausedState);
+    if (isInternalDecodePulseTransition) {
+        logPlaybackDiagnostic(
+            QStringLiteral(
+                "FRAME_SEEK_INTERNAL_PLAYBACK_STATE state=%1 "
+                "position_ms=%2 request=%3")
+                .arg(playbackStateText(state))
+                .arg(m_position)
+                .arg(m_activeFrameSeekRequestId));
+        return;
+    }
+
     m_playbackState = state;
+    if (state == QMediaPlayer::PlayingState
+        || state == QMediaPlayer::StoppedState) {
+        resetFrameSeekRequest();
+    }
     if (state == QMediaPlayer::PlayingState) {
         m_lastDiagnosticPositionNs = -1;
         m_lastDiagnosticVideoFrameNs = -1;
@@ -971,12 +1160,22 @@ void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
             .arg(m_position)
             .arg(playbackDiagnosticTaskState()));
 
+    if (m_isFrameSeekPending
+        && m_isFrameSeekDecodePulse
+        && (status == QMediaPlayer::StalledMedia
+            || status == QMediaPlayer::BufferingMedia
+            || status == QMediaPlayer::BufferedMedia)) {
+        return;
+    }
+
     switch (status) {
     case QMediaPlayer::NoMedia:
+        resetFrameSeekRequest();
         m_hasMedia = false;
         setStatusText(tr("未加载视频"));
         break;
     case QMediaPlayer::LoadingMedia:
+        resetFrameSeekRequest();
         m_hasMedia = false;
         setStatusText(tr("正在加载视频…"));
         break;
@@ -999,7 +1198,9 @@ void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
     case QMediaPlayer::EndOfMedia:
         m_hasMedia = true;
         setStatusText(tr("播放结束"));
-        updateCurrentFrame(std::numeric_limits<qint64>::max() / 1000);
+        if (!m_isFrameSeekPending) {
+            updateCurrentFrame(std::numeric_limits<qint64>::max() / 1000);
+        }
         break;
     case QMediaPlayer::InvalidMedia:
         m_hasMedia = false;
@@ -1022,6 +1223,8 @@ void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
     }
     completeMediaUiVerification();
     completeVideoTranscodeUiVerification();
+    completeFrameStepKeyVerification();
+    startFrameDeliveryVerification();
 }
 
 void MainWindow::handleBufferProgressChanged(float progress)
@@ -1068,9 +1271,9 @@ void MainWindow::handleMediaError(QMediaPlayer::Error error, const QString &erro
     resetFrameSeekRequest();
     updatePlaybackControls();
 
-    const QString message = errorMessage.isEmpty()
-        ? tr("媒体播放发生错误，错误代码：%1").arg(static_cast<int>(error))
-        : errorMessage;
+    logTaskError(tr("视频播放"), errorMessage);
+    const QString message = conciseUiError(
+        errorMessage, tr("无法播放所选视频，请检查文件是否有效。"));
     setStatusText(message);
     QMessageBox::warning(this, tr("播放错误"), message);
 }
@@ -1131,7 +1334,10 @@ void MainWindow::handleProbeFailed(const QString &videoPath, const QString &mess
             .arg(playbackDiagnosticTaskState()));
     m_probeDiagnosticStartMs = -1;
     m_hasMediaInfo = false;
-    setMediaInfoStatus(tr("媒体信息读取失败：%1").arg(message));
+    logTaskError(tr("媒体信息探测"), message);
+    setMediaInfoStatus(
+        tr("媒体信息读取失败：%1")
+            .arg(conciseUiError(message, tr("无法读取媒体信息。"))));
     setVideoTranscodeStatus(tr("媒体信息读取失败，暂不能转码。"));
     updateTranscodeInputDisplay();
     updateVideoTranscodeControls();
@@ -1241,6 +1447,8 @@ void MainWindow::handleIndexSucceeded(const FrameIndex &frameIndex)
         tr("帧索引建立完成 · 已扫描 %1 帧").arg(m_lastIndexProgress));
     updateFrameDisplays();
     completeMediaUiVerification();
+    completeFrameStepKeyVerification();
+    startFrameDeliveryVerification();
 }
 
 void MainWindow::handleIndexFailed(const QString &videoPath,
@@ -1264,7 +1472,10 @@ void MainWindow::handleIndexFailed(const QString &videoPath,
     resetFrameSeekRequest();
     m_frameIndex = FrameIndex{};
     resetFrameSequenceRange();
-    setFrameIndexStatus(tr("帧索引建立失败：%1").arg(message));
+    logTaskError(tr("帧索引"), message);
+    setFrameIndexStatus(
+        tr("帧索引建立失败：%1")
+            .arg(conciseUiError(message, tr("无法建立精确帧索引。"))));
     updateFrameDisplays();
 
 #ifndef NDEBUG
@@ -1355,9 +1566,11 @@ void MainWindow::handleExportFailed(const QString &videoPath,
             .arg(videoPath)
             .arg(message)
             .arg(playbackDiagnosticTaskState()));
+    logTaskError(tr("单帧导出"), message);
     setExportStatus(tr("第%1帧导出失败：%2")
                         .arg(uiFrameNumber)
-                        .arg(message));
+                        .arg(conciseUiError(message,
+                                           tr("无法导出所选帧。"))));
     m_exportPathLabel->setText(QStringLiteral("—"));
     m_exportPathLabel->setToolTip(QString());
     finishFrameExportTask();
@@ -1495,8 +1708,10 @@ void MainWindow::handleSequenceExportFailed(const QString &videoPath,
             .arg(videoPath)
             .arg(message)
             .arg(playbackDiagnosticTaskState()));
+    logTaskError(tr("连续帧导出"), message);
     setFrameSequenceExportStatus(
-        tr("连续帧导出失败：%1").arg(message));
+        tr("连续帧导出失败：%1")
+            .arg(conciseUiError(message, tr("无法导出连续帧。"))));
     setStatusText(tr("连续帧导出已结束，播放保持暂停。"));
     m_sequenceExportPathEdit->clear();
     m_sequenceExportPathEdit->setToolTip(QString());
@@ -1631,7 +1846,10 @@ void MainWindow::handleVideoCreationFailed(
         return;
     }
 
-    setFrameSequenceVideoStatus(tr("视频生成失败：%1").arg(message));
+    logTaskError(tr("图片序列生成视频"), message);
+    setFrameSequenceVideoStatus(
+        tr("视频生成失败：%1")
+            .arg(conciseUiError(message, tr("无法生成无声视频。"))));
     m_sequenceVideoResultEdit->clear();
     m_sequenceVideoResultEdit->setToolTip(QString());
     setStatusText(tr("无声视频生成已结束，播放保持暂停。"));
@@ -1750,8 +1968,10 @@ void MainWindow::handleTranscodeFailed(
         return;
     }
 
+    logTaskError(tr("视频转码"), message);
     setVideoTranscodeStatus(
-        tr("视频转码失败：%1").arg(conciseTranscodeError(message)));
+        tr("视频转码失败：%1")
+            .arg(conciseUiError(message, tr("视频编码失败。"))));
     m_transcodeResultEdit->clear();
     m_transcodeResultEdit->setToolTip(QString());
     setStatusText(tr("视频转码已结束，播放保持暂停。"));
@@ -1779,15 +1999,65 @@ void MainWindow::handleFrameSeekTimeout()
         return;
     }
 
+    qint64 sinkStartTimeUs = -1;
+    if (QVideoSink *videoSink = m_videoWidget->videoSink()) {
+        const QVideoFrame currentFrame = videoSink->videoFrame();
+        if (currentFrame.isValid()) {
+            sinkStartTimeUs = currentFrame.startTime();
+        }
+    }
     logPlaybackDiagnostic(
         QStringLiteral(
-            "FRAME_SEEK_TIMEOUT active_ui=%1 queued_ui=%2 actual_ms=%3 mapped_ui=%4 %5")
+            "FRAME_SEEK_TIMEOUT request=%1 active_ui=%2 queued_ui=%3 "
+            "position_reached=%4 frame_delivered=%5 actual_ms=%6 "
+            "delivered_start_us=%7 delivered_ui=%8 video_serial=%9 "
+            "sink_start_us=%10 %11")
+            .arg(m_activeFrameSeekRequestId)
             .arg(m_activeSeekUiFrameNumber)
             .arg(m_queuedSeekUiFrameNumber)
+            .arg(m_hasFrameSeekPositionReached)
+            .arg(m_hasFrameSeekTargetFrameDelivered)
             .arg(m_position)
-            .arg(m_currentUiFrameNumber)
+            .arg(m_activeSeekDeliveredStartTimeUs)
+            .arg(m_activeSeekDeliveredUiFrameNumber)
+            .arg(m_videoFrameSerial)
+            .arg(sinkStartTimeUs)
             .arg(playbackDiagnosticTaskState()));
-    finishFrameSeekRequest();
+    setStatusText(tr("未能确认目标画面，已停止连续逐帧。"));
+    resetFrameSeekRequest();
+    updatePlaybackControls();
+#ifndef NDEBUG
+    if (m_isFrameDeliveryVerificationPending) {
+        m_isFrameDeliveryVerificationPending = false;
+        QTextStream errorOutput(stderr);
+        errorOutput << "FRAME_DELIVERY_RESULT=failure\n"
+                    << "ERROR=Frame delivery was not confirmed before "
+                       "the seek timeout.\n";
+        errorOutput.flush();
+        QCoreApplication::exit(1);
+    }
+#endif
+}
+
+void MainWindow::handleFrameStepHoldTimeout()
+{
+    m_frameStepHoldTimer->stop();
+    if (!isFrameStepDirectionHeld(m_frameStepDirection)
+        || !canUseFrameStepKeys()) {
+        clearFrameStepKeyState();
+        return;
+    }
+
+    m_isFrameStepContinuous = true;
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_STEP_HOLD_STARTED direction=%1 current_ui=%2")
+            .arg(m_frameStepDirection == FrameStepDirection::Backward
+                     ? QStringLiteral("backward")
+                     : QStringLiteral("forward"))
+            .arg(m_currentUiFrameNumber));
+    if (!m_isFrameSeekPending) {
+        requestHeldFrameStep();
+    }
 }
 
 QString MainWindow::formatTime(qint64 milliseconds)
@@ -1908,7 +2178,8 @@ QString MainWindow::transcodePathWithSuffix(const QString &outputPath,
         QStringLiteral("%1.%2").arg(baseName, suffix.toLower()));
 }
 
-QString MainWindow::conciseTranscodeError(const QString &message)
+QString MainWindow::conciseUiError(const QString &message,
+                                   const QString &fallbackMessage)
 {
     if (message.contains(QStringLiteral("HDR"), Qt::CaseInsensitive)) {
         return tr("暂不支持HDR视频。");
@@ -1919,8 +2190,14 @@ QString MainWindow::conciseTranscodeError(const QString &message)
     if (message.contains(QStringLiteral("没有有效视频流"))) {
         return tr("输入视频没有有效视频流。");
     }
-    if (message.contains(QStringLiteral("无法启动外部工具"))) {
-        return tr("FFmpeg或FFprobe启动失败。");
+    if (message.contains(QStringLiteral("无法启动"))
+        || message.contains(QStringLiteral("FailedToStart"),
+                            Qt::CaseInsensitive)) {
+        return tr("媒体处理工具启动失败。");
+    }
+    if (message.contains(QStringLiteral("连续60秒"))
+        || message.contains(QStringLiteral("超时"))) {
+        return tr("媒体处理超时，请重试。");
     }
     if (message.contains(QStringLiteral("输出"))
         && message.contains(QStringLiteral("验证"))) {
@@ -1931,14 +2208,55 @@ QString MainWindow::conciseTranscodeError(const QString &message)
     firstLine.replace(QLatin1Char('\r'), QLatin1Char('\n'));
     firstLine = firstLine.section(QLatin1Char('\n'), 0, 0).trimmed();
     if (firstLine.isEmpty()) {
-        return tr("视频编码失败。");
+        return fallbackMessage;
     }
-    constexpr qsizetype kMaximumUiErrorLength = 180;
+
+    const QString lowerMessage = message.toLower();
+    const bool containsTechnicalDiagnostic = message.contains(QLatin1Char('\n'))
+        || lowerMessage.contains(QStringLiteral("ffmpeg"))
+        || lowerMessage.contains(QStringLiteral("ffprobe"))
+        || lowerMessage.contains(QStringLiteral("libx264"))
+        || lowerMessage.contains(QStringLiteral("avcodec"))
+        || lowerMessage.contains(QStringLiteral("avformat"))
+        || lowerMessage.contains(QStringLiteral("invalid argument"))
+        || lowerMessage.contains(QStringLiteral("conversion failed"))
+        || lowerMessage.contains(QStringLiteral("error while"))
+        || lowerMessage.contains(QStringLiteral("process crashed"));
+    if (containsTechnicalDiagnostic) {
+        return fallbackMessage;
+    }
+
+    bool containsChineseCharacter = false;
+    for (const QChar character : firstLine) {
+        const ushort unicode = character.unicode();
+        if (unicode >= 0x3400 && unicode <= 0x9fff) {
+            containsChineseCharacter = true;
+            break;
+        }
+    }
+    if (!containsChineseCharacter) {
+        return fallbackMessage;
+    }
+
+    constexpr qsizetype kMaximumUiErrorLength = 120;
     if (firstLine.size() > kMaximumUiErrorLength) {
         firstLine = firstLine.first(kMaximumUiErrorLength)
             + QStringLiteral("…");
     }
     return firstLine;
+}
+
+void MainWindow::logTaskError(const QString &taskName,
+                              const QString &message)
+{
+#ifndef NDEBUG
+    QTextStream errorOutput(stderr);
+    errorOutput << "[VideoMagic][" << taskName << "] " << message << '\n';
+    errorOutput.flush();
+#else
+    Q_UNUSED(taskName);
+    Q_UNUSED(message);
+#endif
 }
 
 void MainWindow::setupUi()
@@ -2543,7 +2861,7 @@ void MainWindow::setupVideoArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
     m_timeLabel = new QLabel(QStringLiteral("00:00 / 00:00"), parentWidget);
     m_timeLabel->setObjectName(QStringLiteral("timeLabel"));
     auto *frameTitleLabel = new QLabel(tr("当前帧 / 总帧数"), parentWidget);
-    frameTitleLabel->setProperty("role", QStringLiteral("muted"));
+    frameTitleLabel->setProperty("role", QStringLiteral("fieldLabel"));
     m_framePositionLabel = new QLabel(QStringLiteral("— / —"), parentWidget);
     m_framePositionLabel->setObjectName(QStringLiteral("framePositionLabel"));
 
@@ -2574,6 +2892,7 @@ void MainWindow::setupControlArea(QWidget *parentWidget, QVBoxLayout *mainLayout
     m_muteButton->setCheckable(true);
 
     auto *volumeLabel = new QLabel(tr("音量"), parentWidget);
+    volumeLabel->setProperty("role", QStringLiteral("fieldLabel"));
     m_volumeSlider = new QSlider(Qt::Horizontal, parentWidget);
     m_volumeSlider->setObjectName(QStringLiteral("volumeSlider"));
     m_volumeSlider->setRange(0, 100);
@@ -2599,9 +2918,12 @@ void MainWindow::setupFrameControlArea(QWidget *parentWidget,
 
     m_previousFrameButton = new QPushButton(tr("上一帧"), parentWidget);
     m_previousFrameButton->setObjectName(QStringLiteral("previousFrameButton"));
+    m_previousFrameButton->setToolTip(tr("上一帧（快捷键 D）"));
     m_nextFrameButton = new QPushButton(tr("下一帧"), parentWidget);
     m_nextFrameButton->setObjectName(QStringLiteral("nextFrameButton"));
+    m_nextFrameButton->setToolTip(tr("下一帧（快捷键 F）"));
     auto *frameNumberLabel = new QLabel(tr("帧号"), parentWidget);
+    frameNumberLabel->setProperty("role", QStringLiteral("fieldLabel"));
     m_frameNumberEdit = new QLineEdit(parentWidget);
     m_frameNumberEdit->setObjectName(QStringLiteral("frameNumberEdit"));
     m_frameNumberEdit->setPlaceholderText(QStringLiteral("—"));
@@ -2629,6 +2951,7 @@ void MainWindow::setupPathArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
     auto *pathLayout = new QHBoxLayout;
 
     auto *pathLabel = new QLabel(tr("视频路径"), parentWidget);
+    pathLabel->setProperty("role", QStringLiteral("fieldLabel"));
     m_pathEdit = new QLineEdit(parentWidget);
     m_pathEdit->setObjectName(QStringLiteral("pathEdit"));
     m_pathEdit->setReadOnly(true);
@@ -2655,23 +2978,30 @@ void MainWindow::setupPathArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
 void MainWindow::setupIcons()
 {
     const QSize iconSize(18, 18);
-    m_openButton->setIcon(loadIcon(QStringLiteral(":/icons/browse.svg")));
-    m_playButton->setIcon(loadIcon(QStringLiteral(":/icons/play.svg")));
+    m_openButton->setIcon(loadPrimaryIcon(
+        QStringLiteral(":/icons/browse_dark.svg"),
+        QStringLiteral(":/icons/browse.svg")));
+    m_playButton->setIcon(loadPrimaryIcon(
+        QStringLiteral(":/icons/play_dark.svg"),
+        QStringLiteral(":/icons/play.svg")));
     m_pauseButton->setIcon(loadIcon(QStringLiteral(":/icons/pause.svg")));
     m_stopButton->setIcon(loadIcon(QStringLiteral(":/icons/stop.svg")));
     m_muteButton->setIcon(loadIcon(QStringLiteral(":/icons/volume.svg")));
-    m_exportFrameButton->setIcon(
-        loadIcon(QStringLiteral(":/icons/export.svg")));
-    m_exportRangeButton->setIcon(
-        loadIcon(QStringLiteral(":/icons/export.svg")));
+    m_exportFrameButton->setIcon(loadPrimaryIcon(
+        QStringLiteral(":/icons/export_dark.svg"),
+        QStringLiteral(":/icons/export.svg")));
+    m_exportRangeButton->setIcon(loadPrimaryIcon(
+        QStringLiteral(":/icons/export_dark.svg"),
+        QStringLiteral(":/icons/export.svg")));
     m_exportAllButton->setIcon(
         loadIcon(QStringLiteral(":/icons/export.svg")));
     m_selectSequenceVideoDirectoryButton->setIcon(
         loadIcon(QStringLiteral(":/icons/browse.svg")));
     m_selectSequenceVideoOutputButton->setIcon(
         loadIcon(QStringLiteral(":/icons/browse.svg")));
-    m_createSequenceVideoButton->setIcon(
-        loadIcon(QStringLiteral(":/icons/convert.svg")));
+    m_createSequenceVideoButton->setIcon(loadPrimaryIcon(
+        QStringLiteral(":/icons/convert_dark.svg"),
+        QStringLiteral(":/icons/convert.svg")));
     m_openButton->setIconSize(iconSize);
     m_playButton->setIconSize(iconSize);
     m_pauseButton->setIconSize(iconSize);
@@ -2714,6 +3044,22 @@ QIcon MainWindow::loadIcon(const QString &resourcePath) const
     return icon;
 }
 
+QIcon MainWindow::loadPrimaryIcon(
+    const QString &normalResourcePath,
+    const QString &disabledResourcePath) const
+{
+    QIcon icon;
+    icon.addFile(normalResourcePath, QSize(), QIcon::Normal);
+    icon.addFile(normalResourcePath, QSize(), QIcon::Active);
+    icon.addFile(normalResourcePath, QSize(), QIcon::Selected);
+    icon.addFile(disabledResourcePath, QSize(), QIcon::Disabled);
+    if (icon.isNull()) {
+        qWarning().noquote()
+            << tr("无法加载主按钮 SVG 图标：%1").arg(normalResourcePath);
+    }
+    return icon;
+}
+
 bool MainWindow::verifyResources() const
 {
     if (!m_isStyleLoaded) {
@@ -2722,14 +3068,18 @@ bool MainWindow::verifyResources() const
 
     const QStringList iconPaths{
         QStringLiteral(":/icons/browse.svg"),
+        QStringLiteral(":/icons/browse_dark.svg"),
         QStringLiteral(":/icons/play.svg"),
+        QStringLiteral(":/icons/play_dark.svg"),
         QStringLiteral(":/icons/pause.svg"),
         QStringLiteral(":/icons/stop.svg"),
         QStringLiteral(":/icons/volume.svg"),
         QStringLiteral(":/icons/mute.svg"),
         QStringLiteral(":/icons/info.svg"),
         QStringLiteral(":/icons/convert.svg"),
-        QStringLiteral(":/icons/export.svg")
+        QStringLiteral(":/icons/convert_dark.svg"),
+        QStringLiteral(":/icons/export.svg"),
+        QStringLiteral(":/icons/export_dark.svg")
     };
 
     for (const QString &iconPath : iconPaths) {
@@ -2737,6 +3087,36 @@ bool MainWindow::verifyResources() const
             qWarning().noquote() << tr("图标资源验证失败：%1").arg(iconPath);
             return false;
         }
+    }
+
+    const QStringList darkIconPaths{
+        QStringLiteral(":/icons/browse_dark.svg"),
+        QStringLiteral(":/icons/play_dark.svg"),
+        QStringLiteral(":/icons/convert_dark.svg"),
+        QStringLiteral(":/icons/export_dark.svg")
+    };
+    for (const QString &darkIconPath : darkIconPaths) {
+        QFile darkIconFile(darkIconPath);
+        if (!darkIconFile.open(QIODevice::ReadOnly | QIODevice::Text)
+            || !darkIconFile.readAll().contains("stroke=\"#20170A\"")) {
+            qWarning().noquote()
+                << tr("主按钮深色图标验证失败：%1").arg(darkIconPath);
+            return false;
+        }
+    }
+
+    qsizetype fieldLabelCount = 0;
+    for (const QLabel *label : findChildren<QLabel *>()) {
+        if (label->property("role").toString()
+            == QStringLiteral("fieldLabel")) {
+            ++fieldLabelCount;
+        }
+    }
+    if (fieldLabelCount < 4
+        || !styleSheet().contains(QStringLiteral(
+            "QLabel[role=\"fieldLabel\"]"))) {
+        qWarning().noquote() << tr("播放区字段标签对比度样式验证失败。");
+        return false;
     }
 
     return true;
@@ -2751,12 +3131,6 @@ void MainWindow::setupPlaybackDiagnostics()
     m_isPlaybackDiagnosticEnabled = diagnosticIndex >= 0;
     if (m_isPlaybackDiagnosticEnabled) {
         m_playbackDiagnosticClock.start();
-        if (QVideoSink *videoSink = m_videoWidget->videoSink()) {
-            connect(videoSink,
-                    &QVideoSink::videoFrameChanged,
-                    this,
-                    [this]() { recordVideoFrameTiming(); });
-        }
         logPlaybackDiagnostic(QStringLiteral(
             "DIAGNOSTIC_ENABLED thresholds=position:250ms,video_frame:150ms"));
         if (diagnosticIndex + 1 < arguments.size()
@@ -2911,6 +3285,225 @@ void MainWindow::setupVideoTranscodeUiVerification()
 #endif
 }
 
+void MainWindow::setupFrameStepKeyVerification()
+{
+#ifndef NDEBUG
+    const QStringList arguments = QCoreApplication::arguments();
+    const int verifyIndex = arguments.indexOf(
+        QStringLiteral("--verify-frame-step-keys"));
+    if (verifyIndex < 0) {
+        return;
+    }
+    if (verifyIndex + 1 >= arguments.size()) {
+        QTimer::singleShot(0, this, []() {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-frame-step-keys <video path>.\n";
+            errorOutput.flush();
+            QCoreApplication::exit(2);
+        });
+        return;
+    }
+
+    m_isFrameStepKeyVerificationPending = true;
+    const QString videoPath = arguments.at(verifyIndex + 1);
+    QTimer::singleShot(0, this, [this, videoPath]() {
+        if (!loadVideoFile(videoPath)) {
+            m_isFrameStepKeyVerificationPending = false;
+            QCoreApplication::exit(2);
+        }
+    });
+    QTimer::singleShot(30000, this, [this]() {
+        if (!m_isFrameStepKeyVerificationPending) {
+            return;
+        }
+        m_isFrameStepKeyVerificationPending = false;
+        m_mediaProbeService->cancel();
+        m_frameIndexService->cancel();
+        QTextStream errorOutput(stderr);
+        errorOutput << "FRAME_STEP_KEY_RESULT=failure\n"
+                    << "ERROR=Frame-step key verification timed out.\n";
+        errorOutput.flush();
+        QCoreApplication::exit(1);
+    });
+#endif
+}
+
+void MainWindow::setupFrameDeliveryVerification()
+{
+#ifndef NDEBUG
+    const QStringList arguments = QCoreApplication::arguments();
+    const int verifyIndex = arguments.indexOf(
+        QStringLiteral("--verify-frame-delivery"));
+    if (verifyIndex < 0) {
+        return;
+    }
+    if (verifyIndex + 2 >= arguments.size()) {
+        QTimer::singleShot(0, this, []() {
+            QTextStream errorOutput(stderr);
+            errorOutput << "Usage: --verify-frame-delivery "
+                           "<video path> <ui-frame,ui-frame,...>.\n";
+            errorOutput.flush();
+            QCoreApplication::exit(2);
+        });
+        return;
+    }
+
+    const QStringList targetTexts = arguments.at(verifyIndex + 2).split(
+        QLatin1Char(','), Qt::SkipEmptyParts);
+    for (const QString &targetText : targetTexts) {
+        bool isValid = false;
+        const qint64 targetUiFrame = targetText.toLongLong(&isValid);
+        if (!isValid || targetUiFrame <= 0) {
+            m_frameDeliveryVerificationTargets.clear();
+            break;
+        }
+        m_frameDeliveryVerificationTargets.append(targetUiFrame);
+    }
+    if (m_frameDeliveryVerificationTargets.isEmpty()) {
+        QTimer::singleShot(0, this, []() {
+            QTextStream errorOutput(stderr);
+            errorOutput << "FRAME_DELIVERY_RESULT=failure\n"
+                        << "ERROR=Invalid frame target list.\n";
+            errorOutput.flush();
+            QCoreApplication::exit(2);
+        });
+        return;
+    }
+
+    m_isFrameDeliveryVerificationPending = true;
+    const QString videoPath = arguments.at(verifyIndex + 1);
+    QTimer::singleShot(0, this, [this, videoPath]() {
+        if (!loadVideoFile(videoPath)) {
+            m_isFrameDeliveryVerificationPending = false;
+            QCoreApplication::exit(2);
+        }
+    });
+    QTimer::singleShot(45000, this, [this]() {
+        if (!m_isFrameDeliveryVerificationPending) {
+            return;
+        }
+        m_isFrameDeliveryVerificationPending = false;
+        resetFrameSeekRequest();
+        m_mediaProbeService->cancel();
+        m_frameIndexService->cancel();
+        QTextStream errorOutput(stderr);
+        errorOutput << "FRAME_DELIVERY_RESULT=failure\n"
+                    << "ERROR=Video-frame delivery verification timed out.\n";
+        errorOutput.flush();
+        QCoreApplication::exit(1);
+    });
+#endif
+}
+
+void MainWindow::startFrameDeliveryVerification()
+{
+#ifndef NDEBUG
+    if (!m_isFrameDeliveryVerificationPending
+        || m_hasFrameDeliveryVerificationStarted
+        || !m_hasMedia
+        || !hasUsableFrameIndex()) {
+        return;
+    }
+
+    for (const qint64 targetUiFrame
+         : std::as_const(m_frameDeliveryVerificationTargets)) {
+        if (!isValidUiFrameNumber(targetUiFrame, m_frameIndex)) {
+            m_isFrameDeliveryVerificationPending = false;
+            QTextStream errorOutput(stderr);
+            errorOutput << "FRAME_DELIVERY_RESULT=failure\n"
+                        << "ERROR=Frame target is outside the scanned index.\n";
+            errorOutput.flush();
+            QCoreApplication::exit(2);
+            return;
+        }
+    }
+
+    m_hasFrameDeliveryVerificationStarted = true;
+    m_frameDeliveryVerificationIndex = 0;
+    m_playerController->play();
+    QTimer::singleShot(250, this, [this]() {
+        if (!m_isFrameDeliveryVerificationPending) {
+            return;
+        }
+        m_playerController->pause();
+        QTimer::singleShot(100, this, [this]() {
+            advanceFrameDeliveryVerification();
+        });
+    });
+#endif
+}
+
+void MainWindow::advanceFrameDeliveryVerification()
+{
+#ifndef NDEBUG
+    if (!m_isFrameDeliveryVerificationPending) {
+        return;
+    }
+    if (m_frameDeliveryVerificationIndex
+        >= m_frameDeliveryVerificationTargets.size()) {
+        m_isFrameDeliveryVerificationPending = false;
+        resetFrameSeekRequest();
+        m_mediaProbeService->cancel();
+        m_frameIndexService->cancel();
+        QTextStream output(stdout);
+        output << "FRAME_DELIVERY_RESULT=success\n";
+        output.flush();
+        QCoreApplication::exit(0);
+        return;
+    }
+
+    const qint64 targetUiFrame = m_frameDeliveryVerificationTargets.at(
+        m_frameDeliveryVerificationIndex);
+    performFrameSeek(targetUiFrame);
+    if (!m_isFrameSeekPending) {
+        m_isFrameDeliveryVerificationPending = false;
+        QTextStream errorOutput(stderr);
+        errorOutput << "FRAME_DELIVERY_RESULT=failure\n"
+                    << "ERROR=Failed to start frame seek.\n";
+        errorOutput.flush();
+        QCoreApplication::exit(1);
+    }
+#endif
+}
+
+void MainWindow::recordFrameDeliveryVerificationResult(
+    qint64 uiFrameNumber,
+    qint64 startTimeUs,
+    qint64 normalizedTimeUs)
+{
+#ifndef NDEBUG
+    if (!m_isFrameDeliveryVerificationPending
+        || m_frameDeliveryVerificationIndex
+            >= m_frameDeliveryVerificationTargets.size()
+        || m_frameDeliveryVerificationTargets.at(
+               m_frameDeliveryVerificationIndex) != uiFrameNumber) {
+        return;
+    }
+
+    QTextStream output(stdout);
+    output << "FRAME_DELIVERY_SAMPLE target_ui=" << uiFrameNumber
+           << " target_us="
+           << frameTimeUsAtUiFrame(m_frameIndex, uiFrameNumber)
+           << " start_us=" << startTimeUs
+           << " normalized_us=" << normalizedTimeUs
+           << " position_ms=" << m_position
+           << " source_first_us=" << m_frameIndex.sourceFirstFrameTimeUs
+           << " playback_offset_us=" << m_frameIndex.playbackOffsetUs
+           << " origin="
+           << (m_videoFrameTimestampOrigin
+                       == VideoFrameTimestampOrigin::PlaybackTimeline
+                   ? "playback"
+                   : "source")
+           << '\n';
+    output.flush();
+    ++m_frameDeliveryVerificationIndex;
+#else
+    Q_UNUSED(uiFrameNumber);
+    Q_UNUSED(startTimeUs);
+    Q_UNUSED(normalizedTimeUs);
+#endif
+}
+
 void MainWindow::connectUi()
 {
     connect(m_openButton, &QPushButton::clicked, this, &MainWindow::openVideo);
@@ -2993,6 +3586,24 @@ void MainWindow::connectPlayerController()
 #endif
     connect(m_playerController, &VideoPlayerController::errorOccurred,
             this, &MainWindow::handleMediaError);
+}
+
+void MainWindow::connectVideoFrameSink()
+{
+    QVideoSink *videoSink = m_videoWidget->videoSink();
+    if (!videoSink || videoSink == m_connectedVideoSink) {
+        return;
+    }
+
+    if (m_videoFrameConnection) {
+        disconnect(m_videoFrameConnection);
+    }
+    m_connectedVideoSink = videoSink;
+    m_videoFrameConnection = connect(
+        videoSink,
+        &QVideoSink::videoFrameChanged,
+        this,
+        &MainWindow::handleVideoFrameChanged);
 }
 
 void MainWindow::connectMediaProbeService()
@@ -3139,6 +3750,7 @@ void MainWindow::resetFrameIndex()
 {
     resetFrameSeekRequest();
     m_frameIndex = FrameIndex{};
+    m_videoFrameTimestampOrigin = VideoFrameTimestampOrigin::Unknown;
     clearIndexedFileInfo();
     m_lastIndexProgress = 0;
     m_isBuildingFrameIndex = false;
@@ -3443,6 +4055,46 @@ qint64 MainWindow::frameSeekReferenceInternalIndex() const
     return currentInternalFrameIndex();
 }
 
+bool MainWindow::stepFrameByDirection(FrameStepDirection direction)
+{
+    if (!m_hasMedia || !hasUsableFrameIndex()) {
+        return false;
+    }
+
+    const qint64 internalFrameIndex = frameSeekReferenceInternalIndex();
+    const qint64 lastInternalFrameIndex =
+        static_cast<qint64>(m_frameIndex.frameTimesUs.size()) - 1;
+    qint64 targetInternalFrameIndex = -1;
+    switch (direction) {
+    case FrameStepDirection::Backward:
+        if (internalFrameIndex <= 0) {
+            return false;
+        }
+        targetInternalFrameIndex = internalFrameIndex - 1;
+        break;
+    case FrameStepDirection::Forward:
+        if (internalFrameIndex < 0
+            || internalFrameIndex >= lastInternalFrameIndex) {
+            return false;
+        }
+        targetInternalFrameIndex = internalFrameIndex + 1;
+        break;
+    case FrameStepDirection::None:
+        return false;
+    }
+
+    const qint64 targetUiFrameNumber = toUiFrameNumber(
+        targetInternalFrameIndex);
+    if (!isValidUiFrameNumber(targetUiFrameNumber, m_frameIndex)) {
+        return false;
+    }
+
+    seekToUiFrame(targetUiFrameNumber);
+    return m_isFrameSeekPending
+        && (m_activeSeekUiFrameNumber == targetUiFrameNumber
+            || m_queuedSeekUiFrameNumber == targetUiFrameNumber);
+}
+
 void MainWindow::seekToUiFrame(qint64 uiFrameNumber)
 {
     if (!m_hasMedia
@@ -3464,7 +4116,6 @@ void MainWindow::seekToUiFrame(qint64 uiFrameNumber)
                 .arg(m_activeSeekUiFrameNumber)
                 .arg(uiFrameNumber)
                 .arg(playbackDiagnosticTaskState()));
-        m_frameNumberEdit->setText(QString::number(uiFrameNumber));
         setStatusText(tr("定位请求已合并，等待定位到第%1帧")
                           .arg(uiFrameNumber));
         updateFrameControls();
@@ -3496,24 +4147,40 @@ void MainWindow::performFrameSeek(qint64 uiFrameNumber)
         return;
     }
 
+    connectVideoFrameSink();
+    clearFrameSeekDeliveryState();
     m_isFrameSeekPending = true;
     m_isSeeking = false;
     m_activeSeekUiFrameNumber = uiFrameNumber;
     m_queuedSeekUiFrameNumber = 0;
+    ++m_nextFrameSeekRequestId;
+    if (m_nextFrameSeekRequestId == 0) {
+        ++m_nextFrameSeekRequestId;
+    }
+    m_activeFrameSeekRequestId = m_nextFrameSeekRequestId;
+    m_activeSeekVideoPath = m_currentVideoPath;
+    m_activeSeekMediaGeneration = m_mediaGeneration;
+    m_activeSeekFirstVideoFrameSerial = m_videoFrameSerial;
     m_frameSeekTimeoutTimer->start(kFrameSeekTimeoutMs);
     logPlaybackDiagnostic(
         QStringLiteral(
-            "FRAME_SEEK_START target_ui=%1 target_us=%2 target_ms=%3 playback_state=%4 %5")
+            "FRAME_SEEK_START request=%1 target_ui=%2 target_us=%3 "
+            "target_ms=%4 playback_state=%5 media_generation=%6 %7")
+            .arg(m_activeFrameSeekRequestId)
             .arg(uiFrameNumber)
             .arg(frameTimeUs)
             .arg(frameTimeMs)
             .arg(playbackStateText(m_playbackState))
+            .arg(m_activeSeekMediaGeneration)
             .arg(playbackDiagnosticTaskState()));
     if (m_playbackState == QMediaPlayer::PlayingState) {
+#ifndef NDEBUG
+        ++m_frameSeekPauseRequestCount;
+#endif
+        m_playbackState = QMediaPlayer::PausedState;
         m_playerController->pause();
     }
 
-    m_frameNumberEdit->setText(QString::number(uiFrameNumber));
     setStatusText(
         tr("定位目标：第%1帧 · %2 us → %3 ms（向上取整）")
             .arg(uiFrameNumber)
@@ -3521,12 +4188,60 @@ void MainWindow::performFrameSeek(qint64 uiFrameNumber)
             .arg(frameTimeMs));
     updatePlaybackControls();
     m_playerController->setPosition(frameTimeMs);
+    const quint64 requestId = m_activeFrameSeekRequestId;
+    QTimer::singleShot(0, this, [this, requestId]() {
+        if (!m_isFrameSeekPending
+            || m_activeFrameSeekRequestId != requestId
+            || m_activeSeekVideoPath != m_currentVideoPath) {
+            return;
+        }
+        m_isFrameSeekAudioSuppressed = true;
+        m_playerController->setMuted(true);
+        m_isFrameSeekDecodePulse = true;
+        m_playerController->play();
+    });
+}
+
+void MainWindow::tryFinishFrameSeekRequest()
+{
+    if (!m_isFrameSeekPending
+        || !m_hasFrameSeekPositionReached
+        || !m_hasFrameSeekTargetFrameDelivered) {
+        return;
+    }
+
+    logPlaybackDiagnostic(
+        QStringLiteral(
+            "FRAME_SEEK_COMPLETE request=%1 target_ui=%2 actual_ms=%3 "
+            "delivered_start_us=%4 delivered_normalized_us=%5")
+            .arg(m_activeFrameSeekRequestId)
+            .arg(m_activeSeekUiFrameNumber)
+            .arg(m_position)
+            .arg(m_activeSeekDeliveredStartTimeUs)
+            .arg(m_activeSeekDeliveredNormalizedTimeUs));
+#ifndef NDEBUG
+    const bool shouldAdvanceDeliveryVerification =
+        m_isFrameDeliveryVerificationPending;
+    recordFrameDeliveryVerificationResult(
+        m_activeSeekUiFrameNumber,
+        m_activeSeekDeliveredStartTimeUs,
+        m_activeSeekDeliveredNormalizedTimeUs);
+#endif
+    finishFrameSeekRequest();
+#ifndef NDEBUG
+    if (shouldAdvanceDeliveryVerification) {
+        QTimer::singleShot(0, this, [this]() {
+            advanceFrameDeliveryVerification();
+        });
+    }
+#endif
 }
 
 void MainWindow::finishFrameSeekRequest()
 {
     m_frameSeekTimeoutTimer->stop();
     const qint64 queuedUiFrameNumber = m_queuedSeekUiFrameNumber;
+    clearFrameSeekDeliveryState();
     m_isFrameSeekPending = false;
     m_activeSeekUiFrameNumber = 0;
     m_queuedSeekUiFrameNumber = 0;
@@ -3544,14 +4259,336 @@ void MainWindow::finishFrameSeekRequest()
     }
 
     updatePlaybackControls();
+    setStatusText(tr("已暂停"));
+    scheduleHeldFrameStep();
 }
 
 void MainWindow::resetFrameSeekRequest()
 {
     m_frameSeekTimeoutTimer->stop();
+    clearFrameSeekDeliveryState();
     m_isFrameSeekPending = false;
     m_activeSeekUiFrameNumber = 0;
     m_queuedSeekUiFrameNumber = 0;
+    clearFrameStepKeyState();
+}
+
+void MainWindow::clearFrameSeekDeliveryState()
+{
+    stopFrameSeekDecodePulse();
+    m_activeSeekVideoPath.clear();
+    m_activeSeekMediaGeneration = 0;
+    m_activeFrameSeekRequestId = 0;
+    m_activeSeekFirstVideoFrameSerial = 0;
+    m_activeSeekDeliveredStartTimeUs = -1;
+    m_activeSeekDeliveredNormalizedTimeUs = -1;
+    m_activeSeekDeliveredUiFrameNumber = 0;
+    m_hasFrameSeekPositionReached = false;
+    m_hasFrameSeekTargetFrameDelivered = false;
+}
+
+void MainWindow::stopFrameSeekDecodePulse()
+{
+    if (m_isFrameSeekDecodePulse) {
+        m_playerController->pause();
+        m_isFrameSeekDecodePulse = false;
+        m_playbackState = QMediaPlayer::PausedState;
+    }
+    restoreFrameSeekAudio();
+}
+
+void MainWindow::restoreFrameSeekAudio()
+{
+    if (!m_isFrameSeekAudioSuppressed) {
+        return;
+    }
+
+    m_isFrameSeekAudioSuppressed = false;
+    m_playerController->setMuted(m_muteButton->isChecked());
+}
+
+qint64 MainWindow::internalFrameAtNormalizedTime(qint64 normalizedTimeUs) const
+{
+    if (!hasUsableFrameIndex() || normalizedTimeUs < 0) {
+        return -1;
+    }
+
+    const auto upperFrame = std::upper_bound(
+        m_frameIndex.frameTimesUs.cbegin(),
+        m_frameIndex.frameTimesUs.cend(),
+        normalizedTimeUs);
+    if (upperFrame == m_frameIndex.frameTimesUs.cbegin()) {
+        return 0;
+    }
+    if (upperFrame == m_frameIndex.frameTimesUs.cend()) {
+        return static_cast<qint64>(m_frameIndex.frameTimesUs.size()) - 1;
+    }
+    return static_cast<qint64>(
+        upperFrame - m_frameIndex.frameTimesUs.cbegin() - 1);
+}
+
+bool MainWindow::mapVideoFrameTimestamp(qint64 startTimeUs,
+                                        qint64 targetUiFrameNumber,
+                                        qint64 *internalFrameIndex,
+                                        qint64 *normalizedTimeUs)
+{
+    if (!internalFrameIndex
+        || !normalizedTimeUs
+        || startTimeUs < 0
+        || !isValidUiFrameNumber(targetUiFrameNumber, m_frameIndex)) {
+        return false;
+    }
+
+    const auto checkedAdd = [](qint64 left, qint64 right, qint64 *result) {
+        if (!result
+            || (right > 0
+                && left > std::numeric_limits<qint64>::max() - right)
+            || (right < 0
+                && left < std::numeric_limits<qint64>::min() - right)) {
+            return false;
+        }
+        *result = left + right;
+        return true;
+    };
+    const auto checkedSubtract = [](qint64 left,
+                                    qint64 right,
+                                    qint64 *result) {
+        if (!result
+            || (right > 0
+                && left < std::numeric_limits<qint64>::min() + right)
+            || (right < 0
+                && left > std::numeric_limits<qint64>::max() + right)) {
+            return false;
+        }
+        *result = left - right;
+        return true;
+    };
+
+    qint64 playbackTimeUs = -1;
+    const bool hasPlaybackTime = checkedAdd(startTimeUs,
+                                            m_frameIndex.playbackOffsetUs,
+                                            &playbackTimeUs)
+        && playbackTimeUs >= 0;
+    qint64 sourceTimeUs = -1;
+    const bool hasSourceTime = checkedSubtract(
+        startTimeUs,
+        m_frameIndex.sourceFirstFrameTimeUs,
+        &sourceTimeUs) && sourceTimeUs >= 0;
+    const qint64 playbackInternalFrame = hasPlaybackTime
+        ? internalFrameAtNormalizedTime(playbackTimeUs)
+        : -1;
+    const qint64 sourceInternalFrame = hasSourceTime
+        ? internalFrameAtNormalizedTime(sourceTimeUs)
+        : -1;
+
+    if (m_videoFrameTimestampOrigin
+        == VideoFrameTimestampOrigin::PlaybackTimeline) {
+        *internalFrameIndex = playbackInternalFrame;
+        *normalizedTimeUs = playbackTimeUs;
+        return playbackInternalFrame >= 0;
+    }
+    if (m_videoFrameTimestampOrigin
+        == VideoFrameTimestampOrigin::SourceTimeline) {
+        *internalFrameIndex = sourceInternalFrame;
+        *normalizedTimeUs = sourceTimeUs;
+        return sourceInternalFrame >= 0;
+    }
+
+    const qint64 targetInternalFrameIndex = toInternalFrameIndex(
+        targetUiFrameNumber);
+    const bool playbackMatches = playbackInternalFrame
+        == targetInternalFrameIndex;
+    const bool sourceMatches = sourceInternalFrame
+        == targetInternalFrameIndex;
+    if (!playbackMatches && !sourceMatches) {
+        return false;
+    }
+
+    bool usePlaybackTimeline = playbackMatches;
+    if (playbackMatches && sourceMatches) {
+        const qint64 targetTimeUs = frameTimeUsAtUiFrame(
+            m_frameIndex, targetUiFrameNumber);
+        const qint64 playbackDistance = playbackTimeUs >= targetTimeUs
+            ? playbackTimeUs - targetTimeUs
+            : targetTimeUs - playbackTimeUs;
+        const qint64 sourceDistance = sourceTimeUs >= targetTimeUs
+            ? sourceTimeUs - targetTimeUs
+            : targetTimeUs - sourceTimeUs;
+        usePlaybackTimeline = playbackDistance <= sourceDistance;
+    }
+
+    m_videoFrameTimestampOrigin = usePlaybackTimeline
+        ? VideoFrameTimestampOrigin::PlaybackTimeline
+        : VideoFrameTimestampOrigin::SourceTimeline;
+    *internalFrameIndex = usePlaybackTimeline
+        ? playbackInternalFrame
+        : sourceInternalFrame;
+    *normalizedTimeUs = usePlaybackTimeline
+        ? playbackTimeUs
+        : sourceTimeUs;
+    logPlaybackDiagnostic(
+        QStringLiteral(
+            "VIDEO_FRAME_TIMESTAMP_ORIGIN origin=%1 start_us=%2 "
+            "source_first_us=%3 playback_offset_us=%4")
+            .arg(usePlaybackTimeline
+                     ? QStringLiteral("playback")
+                     : QStringLiteral("source"))
+            .arg(startTimeUs)
+            .arg(m_frameIndex.sourceFirstFrameTimeUs)
+            .arg(m_frameIndex.playbackOffsetUs));
+    return true;
+}
+
+bool MainWindow::canUseFrameStepKeys() const
+{
+    return m_hasMedia
+        && hasUsableFrameIndex()
+        && !m_isBuildingFrameIndex
+        && !m_isSeeking
+        && m_mediaStatus != QMediaPlayer::NoMedia
+        && m_mediaStatus != QMediaPlayer::LoadingMedia
+        && m_mediaStatus != QMediaPlayer::InvalidMedia
+        && !m_isExporting
+        && !m_isCancelingExport
+        && !m_frameExportService->isRunning()
+        && !m_isSequenceExporting
+        && !m_isCancelingSequenceExport
+        && !m_frameSequenceExportService->isRunning()
+        && !m_isCreatingSequenceVideo
+        && !m_isCancelingSequenceVideo
+        && !m_frameSequenceVideoService->isRunning()
+        && !m_isTranscoding
+        && !m_isCancelingTranscode
+        && !m_videoTranscodeService->isRunning()
+        && m_frameNumberEdit->isEnabled();
+}
+
+bool MainWindow::isFrameStepDirectionHeld(
+    FrameStepDirection direction) const
+{
+    switch (direction) {
+    case FrameStepDirection::Backward:
+        return m_isDKeyPressed;
+    case FrameStepDirection::Forward:
+        return m_isFKeyPressed;
+    case FrameStepDirection::None:
+        return false;
+    }
+    return false;
+}
+
+void MainWindow::handleFrameStepKeyPressed(FrameStepDirection direction)
+{
+    if (isFrameStepDirectionHeld(direction)) {
+        return;
+    }
+
+    if (direction == FrameStepDirection::Backward) {
+        m_isDKeyPressed = true;
+    } else if (direction == FrameStepDirection::Forward) {
+        m_isFKeyPressed = true;
+    } else {
+        return;
+    }
+
+    m_frameStepDirection = direction;
+    m_isFrameStepContinuous = false;
+    if (!canUseFrameStepKeys()) {
+        clearFrameStepKeyState();
+        return;
+    }
+
+    m_frameStepHoldTimer->start(kFrameStepHoldThresholdMs);
+
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_STEP_KEY_PRESS direction=%1 current_ui=%2")
+            .arg(direction == FrameStepDirection::Backward
+                     ? QStringLiteral("backward")
+                     : QStringLiteral("forward"))
+            .arg(m_currentUiFrameNumber));
+    requestHeldFrameStep();
+}
+
+void MainWindow::handleFrameStepKeyReleased(FrameStepDirection direction)
+{
+    if (direction == FrameStepDirection::Backward) {
+        m_isDKeyPressed = false;
+    } else if (direction == FrameStepDirection::Forward) {
+        m_isFKeyPressed = false;
+    }
+
+    bool switchedToOtherHeldDirection = false;
+    if (m_frameStepDirection == direction) {
+        if (direction == FrameStepDirection::Backward
+            && m_isFKeyPressed) {
+            m_frameStepDirection = FrameStepDirection::Forward;
+            switchedToOtherHeldDirection = true;
+        } else if (direction == FrameStepDirection::Forward
+                   && m_isDKeyPressed) {
+            m_frameStepDirection = FrameStepDirection::Backward;
+            switchedToOtherHeldDirection = true;
+        } else {
+            m_frameStepDirection = FrameStepDirection::None;
+        }
+    }
+
+    if (!isFrameStepDirectionHeld(m_frameStepDirection)) {
+        m_frameStepHoldTimer->stop();
+        m_isFrameStepContinuous = false;
+        m_frameStepDirection = FrameStepDirection::None;
+    } else if (switchedToOtherHeldDirection) {
+        m_isFrameStepContinuous = false;
+        m_frameStepHoldTimer->start(kFrameStepHoldThresholdMs);
+    }
+
+    logPlaybackDiagnostic(
+        QStringLiteral("FRAME_STEP_KEY_RELEASE current_ui=%1")
+            .arg(m_currentUiFrameNumber));
+}
+
+void MainWindow::requestHeldFrameStep()
+{
+    if (!isFrameStepDirectionHeld(m_frameStepDirection)
+        || !canUseFrameStepKeys()) {
+        clearFrameStepKeyState();
+        return;
+    }
+    if (m_isFrameSeekPending) {
+        return;
+    }
+
+    if (m_frameStepDirection == FrameStepDirection::None) {
+        clearFrameStepKeyState();
+        return;
+    }
+
+    if (!stepFrameByDirection(m_frameStepDirection)) {
+        clearFrameStepKeyState();
+        return;
+    }
+#ifndef NDEBUG
+    ++m_frameStepSeekSubmissionCount;
+#endif
+}
+
+void MainWindow::scheduleHeldFrameStep()
+{
+    if (!m_isFrameStepContinuous
+        || !isFrameStepDirectionHeld(m_frameStepDirection)) {
+        return;
+    }
+    QTimer::singleShot(0, this, [this]() {
+        requestHeldFrameStep();
+    });
+}
+
+void MainWindow::clearFrameStepKeyState()
+{
+    m_frameStepHoldTimer->stop();
+    m_isDKeyPressed = false;
+    m_isFKeyPressed = false;
+    m_isFrameStepContinuous = false;
+    m_frameStepDirection = FrameStepDirection::None;
 }
 
 void MainWindow::updateFrameDisplays()
@@ -3562,20 +4599,29 @@ void MainWindow::updateFrameDisplays()
 
 void MainWindow::updateCurrentFrame(qint64 position)
 {
-    QString currentFrameText = QStringLiteral("—");
-    m_currentUiFrameNumber = 0;
+    qint64 internalFrameIndex = -1;
     if (hasUsableFrameIndex()) {
         const qint64 safePosition = qBound<qint64>(
             0,
             position,
             std::numeric_limits<qint64>::max() / 1000);
-        const qint64 internalFrameIndex = findInternalFrameAtTime(
+        internalFrameIndex = findInternalFrameAtTime(
             m_frameIndex, safePosition * 1000);
-        const qint64 uiFrameNumber = toUiFrameNumber(internalFrameIndex);
-        if (uiFrameNumber > 0) {
-            m_currentUiFrameNumber = uiFrameNumber;
-            currentFrameText = QString::number(uiFrameNumber);
-        }
+    }
+
+    updateCurrentFrameFromInternalIndex(internalFrameIndex);
+}
+
+void MainWindow::updateCurrentFrameFromInternalIndex(
+    qint64 internalFrameIndex)
+{
+    QString currentFrameText = QStringLiteral("—");
+    const qint64 uiFrameNumber = toUiFrameNumber(internalFrameIndex);
+    if (isValidUiFrameNumber(uiFrameNumber, m_frameIndex)) {
+        m_currentUiFrameNumber = uiFrameNumber;
+        currentFrameText = QString::number(uiFrameNumber);
+    } else {
+        m_currentUiFrameNumber = 0;
     }
 
     m_framePositionLabel->setText(
@@ -3610,10 +4656,10 @@ void MainWindow::updateFrameControls()
         && internalFrameIndex < lastInternalFrameIndex);
 
     if (canSeekByFrame
-        && internalFrameIndex >= 0
+        && isValidUiFrameNumber(m_currentUiFrameNumber, m_frameIndex)
         && !m_frameNumberEdit->hasFocus()) {
-        const qint64 uiFrameNumber = toUiFrameNumber(internalFrameIndex);
-        m_frameNumberEdit->setText(QString::number(uiFrameNumber));
+        m_frameNumberEdit->setText(
+            QString::number(m_currentUiFrameNumber));
     }
 
     updateExportControls();
@@ -4085,6 +5131,7 @@ void MainWindow::startFrameSequenceExport(qint64 startUiFrame,
         return;
     }
 
+    resetFrameSeekRequest();
     const qint64 totalCount = endUiFrame - startUiFrame + 1;
     if (totalCount > kLargeSequenceExportThreshold) {
         const QMessageBox::StandardButton answer = QMessageBox::question(
@@ -4424,6 +5471,493 @@ void MainWindow::finishFrameSequenceVideoTask()
 void MainWindow::setFrameSequenceVideoStatus(const QString &statusText)
 {
     m_sequenceVideoStatusLabel->setText(statusText);
+}
+
+void MainWindow::completeFrameStepKeyVerification()
+{
+#ifndef NDEBUG
+    if (!m_isFrameStepKeyVerificationPending
+        || !m_hasMedia
+        || !hasUsableFrameIndex()
+        || m_frameIndex.frameTimesUs.size() < 180) {
+        return;
+    }
+
+    show();
+    activateWindow();
+    raise();
+    m_previousFrameButton->setFocus();
+    QApplication::processEvents();
+
+    QSignalBlocker controllerSignalBlocker(m_playerController);
+    m_isBuildingFrameIndex = false;
+    m_mediaStatus = QMediaPlayer::LoadedMedia;
+    m_playbackState = QMediaPlayer::PausedState;
+
+    const auto moveToUiFrame = [this](qint64 uiFrameNumber) {
+        resetFrameSeekRequest();
+        const qint64 positionMs = frameTimeMsAtUiFrame(
+            m_frameIndex, uiFrameNumber);
+        if (positionMs < 0) {
+            return false;
+        }
+        m_position = positionMs;
+        updateCurrentFrame(positionMs);
+        updatePlaybackControls();
+        return m_currentUiFrameNumber == uiFrameNumber;
+    };
+    const auto sendKey = [this](QObject *target,
+                                QEvent::Type type,
+                                int key,
+                                Qt::KeyboardModifiers modifiers = Qt::NoModifier,
+                                bool isAutoRepeat = false) {
+        QKeyEvent event(type,
+                        key,
+                        modifiers,
+                        QString(),
+                        isAutoRepeat,
+                        1);
+        QCoreApplication::sendEvent(target, &event);
+    };
+    const auto completeActiveSeek = [this]() {
+        if (!m_isFrameSeekPending
+            || !isValidUiFrameNumber(m_activeSeekUiFrameNumber,
+                                      m_frameIndex)) {
+            return false;
+        }
+        const qint64 targetUiFrame = m_activeSeekUiFrameNumber;
+        const qint64 positionMs = frameTimeMsAtUiFrame(
+            m_frameIndex, targetUiFrame);
+        m_position = positionMs;
+        m_hasFrameSeekPositionReached = true;
+        const qint64 targetInternalFrame = toInternalFrameIndex(
+            targetUiFrame);
+        updateCurrentFrameFromInternalIndex(targetInternalFrame);
+        m_activeSeekDeliveredStartTimeUs = frameTimeUsAtUiFrame(
+            m_frameIndex, targetUiFrame);
+        m_activeSeekDeliveredNormalizedTimeUs =
+            m_activeSeekDeliveredStartTimeUs;
+        m_activeSeekDeliveredUiFrameNumber = targetUiFrame;
+        m_hasFrameSeekTargetFrameDelivered = true;
+        tryFinishFrameSeekRequest();
+        QApplication::processEvents();
+        return m_currentUiFrameNumber == targetUiFrame;
+    };
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool shortForwardValid = moveToUiFrame(100);
+    sendKey(m_previousFrameButton, QEvent::KeyPress, Qt::Key_F);
+    shortForwardValid = shortForwardValid
+        && m_isFrameSeekPending
+        && m_activeSeekUiFrameNumber == 101
+        && m_frameStepSeekSubmissionCount == 1
+        && m_frameStepHoldTimer->isActive()
+        && !m_isFrameStepContinuous;
+    m_hasFrameSeekPositionReached = true;
+    tryFinishFrameSeekRequest();
+    const bool positionAloneWaitsForFrame = m_isFrameSeekPending
+        && !m_hasFrameSeekTargetFrameDelivered;
+
+    QVideoFrame staleVideoFrame(QVideoFrameFormat(
+        QSize(2, 2), QVideoFrameFormat::Format_RGBA8888));
+    staleVideoFrame.setStartTime(frameTimeUsAtUiFrame(m_frameIndex, 100));
+    m_videoFrameTimestampOrigin = VideoFrameTimestampOrigin::Unknown;
+    handleVideoFrameChanged(staleVideoFrame);
+    const bool oldFrameIgnoredValid = m_isFrameSeekPending
+        && m_activeSeekUiFrameNumber == 101
+        && !m_hasFrameSeekTargetFrameDelivered
+        && m_currentUiFrameNumber == 100;
+
+    const quint64 activeMediaGeneration = m_activeSeekMediaGeneration;
+    m_activeSeekMediaGeneration = activeMediaGeneration + 1;
+    staleVideoFrame.setStartTime(frameTimeUsAtUiFrame(m_frameIndex, 101));
+    handleVideoFrameChanged(staleVideoFrame);
+    const bool oldMediaFrameIgnoredValid = m_isFrameSeekPending
+        && !m_hasFrameSeekTargetFrameDelivered;
+    m_activeSeekMediaGeneration = activeMediaGeneration;
+
+    const quint64 activeFirstVideoFrameSerial =
+        m_activeSeekFirstVideoFrameSerial;
+    m_activeSeekFirstVideoFrameSerial = m_videoFrameSerial + 1;
+    handleVideoFrameChanged(staleVideoFrame);
+    const bool preRequestFrameIgnoredValid = m_isFrameSeekPending
+        && !m_hasFrameSeekTargetFrameDelivered;
+    m_activeSeekFirstVideoFrameSerial = activeFirstVideoFrameSerial;
+    sendKey(m_previousFrameButton, QEvent::KeyRelease, Qt::Key_F);
+    const bool shortReleaseStopsHoldValid = !m_frameStepHoldTimer->isActive()
+        && !m_isFrameStepContinuous;
+    shortForwardValid = shortForwardValid
+        && completeActiveSeek()
+        && !m_isFrameSeekPending
+        && m_currentUiFrameNumber == 101
+        && m_frameStepSeekSubmissionCount == 1
+        && m_frameStepDirection == FrameStepDirection::None;
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool shortBackwardValid = moveToUiFrame(100);
+    sendKey(m_nextFrameButton, QEvent::KeyPress, Qt::Key_D);
+    shortBackwardValid = shortBackwardValid
+        && m_isFrameSeekPending
+        && m_activeSeekUiFrameNumber == 99
+        && m_frameStepSeekSubmissionCount == 1;
+    sendKey(m_nextFrameButton, QEvent::KeyRelease, Qt::Key_D);
+    shortBackwardValid = shortBackwardValid
+        && completeActiveSeek()
+        && !m_isFrameSeekPending
+        && m_currentUiFrameNumber == 99
+        && m_frameStepSeekSubmissionCount == 1;
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool frame271ShortValid = true;
+    if (m_frameIndex.frameTimesUs.size() >= 272) {
+        frame271ShortValid = moveToUiFrame(271);
+        sendKey(m_nextFrameButton, QEvent::KeyPress, Qt::Key_F);
+        sendKey(m_nextFrameButton, QEvent::KeyRelease, Qt::Key_F);
+        frame271ShortValid = frame271ShortValid
+            && completeActiveSeek()
+            && !m_isFrameSeekPending
+            && m_currentUiFrameNumber == 272
+            && m_frameStepSeekSubmissionCount == 1;
+    }
+
+    bool buttonStepCoreValid = moveToUiFrame(100);
+    m_nextFrameButton->click();
+    buttonStepCoreValid = buttonStepCoreValid
+        && m_isFrameSeekPending
+        && m_activeSeekUiFrameNumber == 101
+        && completeActiveSeek()
+        && m_currentUiFrameNumber == 101;
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool preThresholdCompletionValid = moveToUiFrame(100);
+    sendKey(m_nextFrameButton, QEvent::KeyPress, Qt::Key_F);
+    preThresholdCompletionValid = preThresholdCompletionValid
+        && completeActiveSeek()
+        && !m_isFrameSeekPending
+        && m_currentUiFrameNumber == 101
+        && m_frameStepSeekSubmissionCount == 1
+        && !m_isFrameStepContinuous;
+    sendKey(m_nextFrameButton, QEvent::KeyRelease, Qt::Key_F);
+    preThresholdCompletionValid = preThresholdCompletionValid
+        && !m_frameStepHoldTimer->isActive()
+        && m_frameStepDirection == FrameStepDirection::None;
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool firstBoundaryValid = moveToUiFrame(1);
+    sendKey(m_previousFrameButton, QEvent::KeyPress, Qt::Key_D);
+    firstBoundaryValid = firstBoundaryValid
+        && !m_isFrameSeekPending
+        && m_currentUiFrameNumber == 1
+        && m_frameStepSeekSubmissionCount == 0
+        && m_frameStepDirection == FrameStepDirection::None;
+    sendKey(m_previousFrameButton, QEvent::KeyRelease, Qt::Key_D);
+
+    const qint64 lastUiFrame = m_frameIndex.frameTimesUs.size();
+    m_frameStepSeekSubmissionCount = 0;
+    bool lastBoundaryValid = moveToUiFrame(lastUiFrame);
+    sendKey(m_nextFrameButton, QEvent::KeyPress, Qt::Key_F);
+    lastBoundaryValid = lastBoundaryValid
+        && !m_isFrameSeekPending
+        && m_currentUiFrameNumber == lastUiFrame
+        && m_frameStepSeekSubmissionCount == 0
+        && m_frameStepDirection == FrameStepDirection::None;
+    sendKey(m_nextFrameButton, QEvent::KeyRelease, Qt::Key_F);
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool longForwardValid = moveToUiFrame(100);
+    sendKey(m_nextFrameButton, QEvent::KeyPress, Qt::Key_F);
+    handleFrameStepHoldTimeout();
+    longForwardValid = longForwardValid
+        && m_isFrameStepContinuous
+        && m_activeSeekUiFrameNumber == 101
+        && completeActiveSeek()
+        && m_isFrameSeekPending
+        && m_activeSeekUiFrameNumber == 102
+        && completeActiveSeek()
+        && m_isFrameSeekPending
+        && m_activeSeekUiFrameNumber == 103;
+    sendKey(m_nextFrameButton, QEvent::KeyRelease, Qt::Key_F);
+    longForwardValid = longForwardValid
+        && completeActiveSeek()
+        && !m_isFrameSeekPending
+        && m_currentUiFrameNumber == 103
+        && m_frameStepSeekSubmissionCount == 3;
+    const qint64 releasedForwardFrame = m_currentUiFrameNumber;
+    QApplication::processEvents();
+    const bool releaseStopsValid = !m_isFrameSeekPending
+        && m_currentUiFrameNumber == releasedForwardFrame
+        && m_frameStepDirection == FrameStepDirection::None;
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool longBackwardValid = moveToUiFrame(100);
+    sendKey(m_previousFrameButton, QEvent::KeyPress, Qt::Key_D);
+    handleFrameStepHoldTimeout();
+    longBackwardValid = longBackwardValid
+        && m_isFrameStepContinuous
+        && m_activeSeekUiFrameNumber == 99
+        && completeActiveSeek()
+        && m_activeSeekUiFrameNumber == 98
+        && completeActiveSeek()
+        && m_activeSeekUiFrameNumber == 97;
+    sendKey(m_previousFrameButton, QEvent::KeyRelease, Qt::Key_D);
+    longBackwardValid = longBackwardValid
+        && completeActiveSeek()
+        && !m_isFrameSeekPending
+        && m_currentUiFrameNumber == 97
+        && m_frameStepSeekSubmissionCount == 3;
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool directionSwitchValid = moveToUiFrame(100);
+    sendKey(m_previousFrameButton, QEvent::KeyPress, Qt::Key_D);
+    sendKey(m_nextFrameButton, QEvent::KeyPress, Qt::Key_F);
+    handleFrameStepHoldTimeout();
+    directionSwitchValid = directionSwitchValid
+        && m_activeSeekUiFrameNumber == 99
+        && m_queuedSeekUiFrameNumber == 0
+        && m_frameStepDirection == FrameStepDirection::Forward
+        && completeActiveSeek()
+        && m_isFrameSeekPending
+        && m_activeSeekUiFrameNumber == 100;
+    sendKey(m_previousFrameButton, QEvent::KeyRelease, Qt::Key_D);
+    sendKey(m_nextFrameButton, QEvent::KeyRelease, Qt::Key_F);
+    directionSwitchValid = directionSwitchValid
+        && completeActiveSeek()
+        && !m_isFrameSeekPending
+        && m_currentUiFrameNumber == 100;
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool autoRepeatBoundedValid = moveToUiFrame(100);
+    sendKey(m_nextFrameButton, QEvent::KeyPress, Qt::Key_F);
+    for (int repeatIndex = 0; repeatIndex < 32; ++repeatIndex) {
+        sendKey(m_nextFrameButton,
+                QEvent::KeyPress,
+                Qt::Key_F,
+                Qt::NoModifier,
+                true);
+    }
+    autoRepeatBoundedValid = autoRepeatBoundedValid
+        && m_frameStepSeekSubmissionCount == 1
+        && m_activeSeekUiFrameNumber == 101
+        && m_queuedSeekUiFrameNumber == 0;
+    sendKey(m_nextFrameButton, QEvent::KeyRelease, Qt::Key_F);
+    autoRepeatBoundedValid = autoRepeatBoundedValid
+        && completeActiveSeek()
+        && !m_isFrameSeekPending;
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool timeoutStopsHoldValid = moveToUiFrame(100);
+    sendKey(m_nextFrameButton, QEvent::KeyPress, Qt::Key_F);
+    timeoutStopsHoldValid = timeoutStopsHoldValid
+        && m_isFrameSeekPending
+        && m_frameStepSeekSubmissionCount == 1;
+    handleFrameSeekTimeout();
+    QApplication::processEvents();
+    timeoutStopsHoldValid = timeoutStopsHoldValid
+        && !m_isFrameSeekPending
+        && m_frameStepDirection == FrameStepDirection::None
+        && m_frameStepSeekSubmissionCount == 1;
+    sendKey(m_nextFrameButton, QEvent::KeyRelease, Qt::Key_F);
+
+    const int volumeBeforePlayingSeek = m_volumeSlider->value();
+    const bool mutedBeforePlayingSeek = m_muteButton->isChecked();
+    m_frameSeekPauseRequestCount = 0;
+    bool playingPauseValid = moveToUiFrame(100);
+    m_playbackState = QMediaPlayer::PlayingState;
+    sendKey(m_nextFrameButton, QEvent::KeyPress, Qt::Key_F);
+    QApplication::processEvents();
+    playingPauseValid = playingPauseValid
+        && m_isFrameSeekPending
+        && m_activeSeekUiFrameNumber == 101
+        && m_frameSeekPauseRequestCount == 1
+        && m_playbackState == QMediaPlayer::PausedState
+        && m_isFrameSeekDecodePulse
+        && m_isFrameSeekAudioSuppressed;
+    handlePlaybackStateChanged(QMediaPlayer::PlayingState);
+    const bool pulseStateHiddenValid =
+        m_playbackState == QMediaPlayer::PausedState;
+    const bool audioStateUnchanged =
+        m_volumeSlider->value() == volumeBeforePlayingSeek
+        && m_muteButton->isChecked() == mutedBeforePlayingSeek;
+    sendKey(m_nextFrameButton, QEvent::KeyRelease, Qt::Key_F);
+    playingPauseValid = playingPauseValid
+        && completeActiveSeek()
+        && m_playbackState == QMediaPlayer::PausedState;
+    const bool pulseAudioRestoredValid = !m_isFrameSeekDecodePulse
+        && !m_isFrameSeekAudioSuppressed
+        && m_volumeSlider->value() == volumeBeforePlayingSeek
+        && m_muteButton->isChecked() == mutedBeforePlayingSeek;
+
+    const bool vfrTimestampValid = m_frameIndex.frameTimesUs.size() != 180
+        || (frameTimeUsAtUiFrame(m_frameIndex, 60) == 3933333
+            && frameTimeUsAtUiFrame(m_frameIndex, 61) == 4000000
+            && frameTimeUsAtUiFrame(m_frameIndex, 62) == 4033333);
+    const bool cfrTimestampValid = m_frameIndex.frameTimesUs.size() != 250
+        || (frameTimeUsAtUiFrame(m_frameIndex, 1) == 0
+            && frameTimeUsAtUiFrame(m_frameIndex, 100) == 3960000
+            && frameTimeUsAtUiFrame(m_frameIndex, 250) == 9960000);
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool editableFocusValid = moveToUiFrame(100);
+    m_frameNumberEdit->setFocus();
+    QApplication::processEvents();
+    sendKey(m_frameNumberEdit, QEvent::KeyPress, Qt::Key_F);
+    sendKey(m_frameNumberEdit, QEvent::KeyRelease, Qt::Key_F);
+    editableFocusValid = editableFocusValid
+        && !m_isFrameSeekPending
+        && m_frameStepSeekSubmissionCount == 0;
+    const double customFpsBefore = m_transcodeCustomFpsSpin->value();
+    const bool customFpsWasEnabled = m_transcodeCustomFpsSpin->isEnabled();
+    m_transcodeCustomFpsSpin->setEnabled(true);
+    m_transcodeCustomFpsSpin->setFocus();
+    QApplication::processEvents();
+    sendKey(m_transcodeCustomFpsSpin, QEvent::KeyPress, Qt::Key_D);
+    sendKey(m_transcodeCustomFpsSpin, QEvent::KeyRelease, Qt::Key_D);
+    editableFocusValid = editableFocusValid
+        && !m_isFrameSeekPending
+        && m_transcodeCustomFpsSpin->value() == customFpsBefore;
+    m_transcodeCustomFpsSpin->setEnabled(customFpsWasEnabled);
+
+    m_previousFrameButton->setFocus();
+    m_frameStepSeekSubmissionCount = 0;
+    bool taskLockValid = moveToUiFrame(100);
+    m_isTranscoding = true;
+    updatePlaybackControls();
+    sendKey(m_previousFrameButton, QEvent::KeyPress, Qt::Key_F);
+    sendKey(m_previousFrameButton, QEvent::KeyRelease, Qt::Key_F);
+    taskLockValid = taskLockValid
+        && !m_isFrameSeekPending
+        && m_frameStepSeekSubmissionCount == 0
+        && !m_nextFrameButton->isEnabled();
+    m_isTranscoding = false;
+    updatePlaybackControls();
+
+    m_frameStepSeekSubmissionCount = 0;
+    bool windowDeactivateValid = moveToUiFrame(100);
+    activateWindow();
+    raise();
+    m_previousFrameButton->setFocus();
+    QApplication::processEvents();
+    const bool windowWasActive = QApplication::activeWindow() == this;
+    sendKey(m_previousFrameButton, QEvent::KeyPress, Qt::Key_F);
+    const bool deactivatedSeekStarted = m_isFrameSeekPending
+        && m_frameStepSeekSubmissionCount == 1;
+    QEvent windowDeactivateEvent(QEvent::WindowDeactivate);
+    QCoreApplication::sendEvent(this, &windowDeactivateEvent);
+    const bool deactivatedDirectionCleared =
+        m_frameStepDirection == FrameStepDirection::None;
+    const bool deactivatedSeekCanceled = !m_isFrameSeekPending;
+    const bool deactivatedSubmissionBounded =
+        m_frameStepSeekSubmissionCount == 1;
+    windowDeactivateValid = windowDeactivateValid
+        && windowWasActive
+        && deactivatedSeekStarted
+        && deactivatedDirectionCleared
+        && deactivatedSeekCanceled
+        && deactivatedSubmissionBounded;
+
+    activateWindow();
+    raise();
+    m_previousFrameButton->setFocus();
+    QApplication::processEvents();
+    bool videoResetValid = moveToUiFrame(100);
+    sendKey(m_previousFrameButton, QEvent::KeyPress, Qt::Key_F);
+    videoResetValid = videoResetValid && m_isFrameSeekPending;
+    resetFrameSeekRequest();
+    videoResetValid = videoResetValid
+        && !m_isFrameSeekPending
+        && m_frameStepDirection == FrameStepDirection::None
+        && !m_isDKeyPressed
+        && !m_isFKeyPressed;
+
+    const bool tooltipValid = m_previousFrameButton->toolTip().contains(
+                                  QStringLiteral("D"))
+        && m_nextFrameButton->toolTip().contains(QStringLiteral("F"));
+    const bool verificationPassed = shortForwardValid
+        && shortBackwardValid
+        && shortReleaseStopsHoldValid
+        && frame271ShortValid
+        && buttonStepCoreValid
+        && preThresholdCompletionValid
+        && firstBoundaryValid
+        && lastBoundaryValid
+        && longForwardValid
+        && longBackwardValid
+        && releaseStopsValid
+        && positionAloneWaitsForFrame
+        && oldFrameIgnoredValid
+        && oldMediaFrameIgnoredValid
+        && preRequestFrameIgnoredValid
+        && directionSwitchValid
+        && autoRepeatBoundedValid
+        && timeoutStopsHoldValid
+        && playingPauseValid
+        && pulseStateHiddenValid
+        && pulseAudioRestoredValid
+        && audioStateUnchanged
+        && vfrTimestampValid
+        && cfrTimestampValid
+        && editableFocusValid
+        && taskLockValid
+        && windowDeactivateValid
+        && videoResetValid
+        && tooltipValid;
+
+    resetFrameSeekRequest();
+    m_isFrameStepKeyVerificationPending = false;
+    m_mediaProbeService->cancel();
+    m_frameIndexService->cancel();
+    QTextStream output(stdout);
+    output << "FRAME_STEP_KEY_RESULT="
+           << (verificationPassed ? "success" : "failure") << '\n'
+           << "SHORT_FORWARD_VALID=" << shortForwardValid << '\n'
+           << "SHORT_BACKWARD_VALID=" << shortBackwardValid << '\n'
+           << "SHORT_RELEASE_STOPS_HOLD_VALID="
+           << shortReleaseStopsHoldValid << '\n'
+           << "FRAME_271_SHORT_VALID=" << frame271ShortValid << '\n'
+           << "BUTTON_STEP_CORE_VALID=" << buttonStepCoreValid << '\n'
+           << "PRE_THRESHOLD_COMPLETION_VALID="
+           << preThresholdCompletionValid << '\n'
+           << "FIRST_BOUNDARY_VALID=" << firstBoundaryValid << '\n'
+           << "LAST_BOUNDARY_VALID=" << lastBoundaryValid << '\n'
+           << "LONG_FORWARD_VALID=" << longForwardValid << '\n'
+           << "LONG_BACKWARD_VALID=" << longBackwardValid << '\n'
+           << "RELEASE_STOPS_VALID=" << releaseStopsValid << '\n'
+           << "POSITION_ALONE_WAITS_FOR_FRAME="
+           << positionAloneWaitsForFrame << '\n'
+           << "OLD_FRAME_IGNORED_VALID=" << oldFrameIgnoredValid << '\n'
+           << "OLD_MEDIA_FRAME_IGNORED_VALID="
+           << oldMediaFrameIgnoredValid << '\n'
+           << "PRE_REQUEST_FRAME_IGNORED_VALID="
+           << preRequestFrameIgnoredValid << '\n'
+           << "DIRECTION_SWITCH_VALID=" << directionSwitchValid << '\n'
+           << "AUTO_REPEAT_BOUNDED_VALID="
+           << autoRepeatBoundedValid << '\n'
+           << "TIMEOUT_STOPS_HOLD_VALID="
+           << timeoutStopsHoldValid << '\n'
+           << "PLAYING_PAUSE_VALID=" << playingPauseValid << '\n'
+           << "PULSE_STATE_HIDDEN_VALID=" << pulseStateHiddenValid << '\n'
+           << "PULSE_AUDIO_RESTORED_VALID="
+           << pulseAudioRestoredValid << '\n'
+           << "AUDIO_STATE_UNCHANGED=" << audioStateUnchanged << '\n'
+           << "VFR_TIMESTAMP_VALID=" << vfrTimestampValid << '\n'
+           << "CFR_TIMESTAMP_VALID=" << cfrTimestampValid << '\n'
+           << "EDITABLE_FOCUS_VALID=" << editableFocusValid << '\n'
+           << "TASK_LOCK_VALID=" << taskLockValid << '\n'
+           << "WINDOW_DEACTIVATE_VALID=" << windowDeactivateValid << '\n'
+           << "WINDOW_WAS_ACTIVE=" << windowWasActive << '\n'
+           << "WINDOW_DEACTIVATE_SEEK_STARTED="
+           << deactivatedSeekStarted << '\n'
+           << "WINDOW_DEACTIVATE_DIRECTION_CLEARED="
+           << deactivatedDirectionCleared << '\n'
+           << "WINDOW_DEACTIVATE_SEEK_CANCELED="
+           << deactivatedSeekCanceled << '\n'
+           << "WINDOW_DEACTIVATE_SUBMISSION_BOUNDED="
+           << deactivatedSubmissionBounded << '\n'
+           << "VIDEO_RESET_VALID=" << videoResetValid << '\n'
+           << "TOOLTIP_VALID=" << tooltipValid << '\n';
+    output.flush();
+    QCoreApplication::exit(verificationPassed ? 0 : 1);
+#endif
 }
 
 void MainWindow::completeFrameSequenceVideoUiVerification(
@@ -4867,6 +6401,15 @@ void MainWindow::completeVideoTranscodeUiVerification()
     m_indexedFileSize = recordedSourceSize;
     const bool sourceChangeCheckValid = sourceInitiallyUnchanged
         && simulatedSourceChangeDetected;
+    const QString technicalDiagnostic = QStringLiteral(
+        "ffmpeg version 8.0\nError while opening encoder: Invalid argument");
+    const QString technicalFallback = tr("视频编码失败。");
+    const QString simpleValidationMessage = tr("输出父目录不存在。");
+    const bool uiErrorSanitizationValid =
+        conciseUiError(technicalDiagnostic, technicalFallback)
+            == technicalFallback
+        && conciseUiError(simpleValidationMessage, technicalFallback)
+            == simpleValidationMessage;
 
     const bool presetMappingValid = m_transcodeResolutionCombo->count() == 5
         && !m_transcodeResolutionCombo->itemData(0).toSize().isValid()
@@ -4878,6 +6421,78 @@ void MainWindow::completeVideoTranscodeUiVerification()
             == QSize(2560, 1440)
         && m_transcodeResolutionCombo->itemData(4).toSize()
             == QSize(3840, 2160);
+    const QString popupStyleSheet = styleSheet();
+    const auto popupPaletteIsReadable = [](QComboBox *comboBox) {
+        if (!comboBox || !comboBox->view()) {
+            return false;
+        }
+        comboBox->showPopup();
+        QApplication::processEvents();
+        const QPalette palette = comboBox->view()->palette();
+        const QColor textColor = palette.color(QPalette::Active,
+                                               QPalette::Text);
+        const QColor baseColor = palette.color(QPalette::Active,
+                                               QPalette::Base);
+        const QColor highlightedTextColor = palette.color(
+            QPalette::Active, QPalette::HighlightedText);
+        const QColor highlightColor = palette.color(QPalette::Active,
+                                                    QPalette::Highlight);
+        const bool isVisible = comboBox->view()->isVisible();
+        comboBox->hidePopup();
+        return isVisible
+            && std::abs(textColor.lightness() - baseColor.lightness()) >= 80
+            && std::abs(highlightedTextColor.lightness()
+                        - highlightColor.lightness()) >= 60;
+    };
+    const bool popupItemsValid =
+        m_transcodeFormatCombo->itemText(0) == QStringLiteral("MP4")
+        && m_transcodeFormatCombo->itemText(1) == QStringLiteral("MKV")
+        && m_transcodeFormatCombo->itemText(2) == QStringLiteral("MOV")
+        && m_transcodeResolutionCombo->itemText(0)
+            == tr("保持原分辨率")
+        && m_transcodeResolutionCombo->itemText(4).startsWith(
+            QStringLiteral("4K"))
+        && m_transcodeFrameRateCombo->itemText(0)
+            == tr("保持原帧率")
+        && m_transcodeFrameRateCombo->itemText(
+               m_transcodeFrameRateCombo->count() - 1) == tr("自定义");
+    const bool popupStyleSelectorsValid = popupStyleSheet.contains(
+            QStringLiteral("QComboBox QAbstractItemView::item:hover"))
+        && popupStyleSheet.contains(
+            QStringLiteral("QComboBox QAbstractItemView::item:selected"))
+        && popupStyleSheet.contains(
+            QStringLiteral("QComboBox QAbstractItemView::item:disabled"));
+    const bool comboPopupReadableValid = popupItemsValid
+        && popupStyleSelectorsValid
+        && popupPaletteIsReadable(m_transcodeFormatCombo)
+        && popupPaletteIsReadable(m_transcodeResolutionCombo)
+        && popupPaletteIsReadable(m_transcodeFrameRateCombo);
+    const QStringList transcodeFieldTexts{
+        tr("输入视频"),
+        tr("输出格式"),
+        tr("目标分辨率"),
+        tr("预计输出尺寸"),
+        tr("目标帧率"),
+        tr("自定义帧率")
+    };
+    bool transcodeFieldLabelsReadableValid = true;
+    for (const QString &fieldText : transcodeFieldTexts) {
+        QLabel *matchingLabel = nullptr;
+        const QList<QLabel *> labels = card->findChildren<QLabel *>();
+        for (QLabel *label : labels) {
+            if (label->text() == fieldText) {
+                matchingLabel = label;
+                break;
+            }
+        }
+        if (!matchingLabel
+            || matchingLabel->palette()
+                   .color(QPalette::Active, QPalette::WindowText)
+                   .lightness() < 120) {
+            transcodeFieldLabelsReadableValid = false;
+            break;
+        }
+    }
     const QSize fourByThree = estimatedTranscodeSize(
         QSize(640, 480), QSize(1920, 1080));
     const QSize portrait = estimatedTranscodeSize(
@@ -5026,7 +6641,10 @@ void MainWindow::completeVideoTranscodeUiVerification()
 
     const bool verificationPassed = defaultStateValid
         && sourceChangeCheckValid
+        && uiErrorSanitizationValid
         && presetMappingValid
+        && comboPopupReadableValid
+        && transcodeFieldLabelsReadableValid
         && estimatedSizeValid
         && formatSuffixValid
         && customFrameRateValid
@@ -5051,8 +6669,14 @@ void MainWindow::completeVideoTranscodeUiVerification()
            << (defaultStateValid ? "true" : "false") << '\n'
            << "SOURCE_CHANGE_CHECK_VALID="
            << (sourceChangeCheckValid ? "true" : "false") << '\n'
+           << "UI_ERROR_SANITIZATION_VALID="
+           << (uiErrorSanitizationValid ? "true" : "false") << '\n'
            << "PRESET_MAPPING_VALID="
            << (presetMappingValid ? "true" : "false") << '\n'
+           << "COMBO_POPUP_READABLE_VALID="
+           << (comboPopupReadableValid ? "true" : "false") << '\n'
+           << "TRANSCODE_FIELD_LABELS_READABLE_VALID="
+           << (transcodeFieldLabelsReadableValid ? "true" : "false") << '\n'
            << "ESTIMATED_SIZE_VALID="
            << (estimatedSizeValid ? "true" : "false") << '\n'
            << "FORMAT_SUFFIX_VALID="

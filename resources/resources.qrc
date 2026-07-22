@@ -2,13 +2,17 @@
     <qresource prefix="/">
         <file alias="styles/black_gold.qss">../assets/styles/black_gold.qss</file>
         <file alias="icons/browse.svg">../assets/icons/browse.svg</file>
+        <file alias="icons/browse_dark.svg">../assets/icons/browse_dark.svg</file>
         <file alias="icons/play.svg">../assets/icons/play.svg</file>
+        <file alias="icons/play_dark.svg">../assets/icons/play_dark.svg</file>
         <file alias="icons/pause.svg">../assets/icons/pause.svg</file>
         <file alias="icons/stop.svg">../assets/icons/stop.svg</file>
         <file alias="icons/volume.svg">../assets/icons/volume.svg</file>
         <file alias="icons/mute.svg">../assets/icons/mute.svg</file>
         <file alias="icons/info.svg">../assets/icons/info.svg</file>
         <file alias="icons/convert.svg">../assets/icons/convert.svg</file>
+        <file alias="icons/convert_dark.svg">../assets/icons/convert_dark.svg</file>
         <file alias="icons/export.svg">../assets/icons/export.svg</file>
+        <file alias="icons/export_dark.svg">../assets/icons/export_dark.svg</file>
     </qresource>
 </RCC>

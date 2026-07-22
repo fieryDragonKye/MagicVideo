@@ -13,6 +13,7 @@
 class QFrame;
 class QComboBox;
 class QDoubleSpinBox;
+class QEvent;
 class QGridLayout;
 class QIntValidator;
 class QLabel;
@@ -23,6 +24,8 @@ class QScrollArea;
 class QSize;
 class QSlider;
 class QTimer;
+class QVideoFrame;
+class QVideoSink;
 class QVideoWidget;
 class QVBoxLayout;
 class FrameExportService;
@@ -70,6 +73,7 @@ private slots:
     void handleProgressPressed();
     void handleProgressMoved(int value);
     void handleProgressReleased();
+    void handleVideoFrameChanged(const QVideoFrame &frame);
     void handlePositionChanged(qint64 position);
     void handleDurationChanged(qint64 duration);
     void handlePlaybackStateChanged(QMediaPlayer::PlaybackState state);
@@ -145,8 +149,23 @@ private slots:
                                const QString &message);
     void handleTranscodeCanceled(const VideoTranscodeRequest &request);
     void handleFrameSeekTimeout();
+    void handleFrameStepHoldTimeout();
 
 private:
+    enum class FrameStepDirection {
+        None,
+        Backward,
+        Forward
+    };
+
+    enum class VideoFrameTimestampOrigin {
+        Unknown,
+        PlaybackTimeline,
+        SourceTimeline
+    };
+
+    bool event(QEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
     static QString formatTime(qint64 milliseconds);
     static QString formatFps(double fps);
     static QString formatBitRate(qint64 bitRate);
@@ -158,7 +177,10 @@ private:
     static QString formatDurationUs(qint64 durationUs);
     static QString transcodePathWithSuffix(const QString &outputPath,
                                            const QString &suffix);
-    static QString conciseTranscodeError(const QString &message);
+    static QString conciseUiError(const QString &message,
+                                  const QString &fallbackMessage);
+    static void logTaskError(const QString &taskName,
+                             const QString &message);
 
     void setupUi();
     QFrame *createHeader(QWidget *parentWidget);
@@ -190,12 +212,18 @@ private:
     void setupMediaUiVerification();
     void setupFrameSequenceVideoUiVerification();
     void setupVideoTranscodeUiVerification();
+    void setupFrameStepKeyVerification();
+    void setupFrameDeliveryVerification();
     void setupPlaybackDiagnostics();
+    void installFrameStepEventFilters();
     bool loadStyleSheet();
     QIcon loadIcon(const QString &resourcePath) const;
+    QIcon loadPrimaryIcon(const QString &normalResourcePath,
+                          const QString &disabledResourcePath) const;
     bool verifyResources() const;
     void connectUi();
     void connectPlayerController();
+    void connectVideoFrameSink();
     void connectMediaProbeService();
     void connectFrameIndexService();
     void connectFrameExportService();
@@ -227,10 +255,28 @@ private:
     QString totalFrameText() const;
     qint64 currentInternalFrameIndex() const;
     qint64 frameSeekReferenceInternalIndex() const;
+    bool stepFrameByDirection(FrameStepDirection direction);
     void seekToUiFrame(qint64 uiFrameNumber);
     void performFrameSeek(qint64 uiFrameNumber);
+    void tryFinishFrameSeekRequest();
     void finishFrameSeekRequest();
     void resetFrameSeekRequest();
+    void clearFrameSeekDeliveryState();
+    void stopFrameSeekDecodePulse();
+    void restoreFrameSeekAudio();
+    bool mapVideoFrameTimestamp(qint64 startTimeUs,
+                                qint64 targetUiFrameNumber,
+                                qint64 *internalFrameIndex,
+                                qint64 *normalizedTimeUs);
+    qint64 internalFrameAtNormalizedTime(qint64 normalizedTimeUs) const;
+    void updateCurrentFrameFromInternalIndex(qint64 internalFrameIndex);
+    bool canUseFrameStepKeys() const;
+    bool isFrameStepDirectionHeld(FrameStepDirection direction) const;
+    void handleFrameStepKeyPressed(FrameStepDirection direction);
+    void handleFrameStepKeyReleased(FrameStepDirection direction);
+    void requestHeldFrameStep();
+    void scheduleHeldFrameStep();
+    void clearFrameStepKeyState();
     void updateFrameDisplays();
     void updateCurrentFrame(qint64 position);
     void updateFrameControls();
@@ -293,6 +339,12 @@ private:
     void completeFrameSequenceVideoUiVerification(
         const QString &sequenceDirectory);
     void completeVideoTranscodeUiVerification();
+    void completeFrameStepKeyVerification();
+    void startFrameDeliveryVerification();
+    void advanceFrameDeliveryVerification();
+    void recordFrameDeliveryVerificationResult(qint64 uiFrameNumber,
+                                               qint64 startTimeUs,
+                                               qint64 normalizedTimeUs);
     void completeMediaUiVerification();
     void updatePlaybackControls();
     void updateTimeLabel(qint64 position);
@@ -313,6 +365,9 @@ private:
     FrameSequenceVideoService *m_frameSequenceVideoService = nullptr;
     VideoTranscodeService *m_videoTranscodeService = nullptr;
     QTimer *m_frameSeekTimeoutTimer = nullptr;
+    QTimer *m_frameStepHoldTimer = nullptr;
+    QVideoSink *m_connectedVideoSink = nullptr;
+    QMetaObject::Connection m_videoFrameConnection;
     QVideoWidget *m_videoWidget = nullptr;
     QPushButton *m_openButton = nullptr;
     QPushButton *m_playButton = nullptr;
@@ -409,6 +464,19 @@ private:
     qint64 m_currentUiFrameNumber = 0;
     qint64 m_activeSeekUiFrameNumber = 0;
     qint64 m_queuedSeekUiFrameNumber = 0;
+    QString m_activeSeekVideoPath;
+    FrameStepDirection m_frameStepDirection = FrameStepDirection::None;
+    VideoFrameTimestampOrigin m_videoFrameTimestampOrigin =
+        VideoFrameTimestampOrigin::Unknown;
+    quint64 m_mediaGeneration = 0;
+    quint64 m_activeSeekMediaGeneration = 0;
+    quint64 m_videoFrameSerial = 0;
+    quint64 m_nextFrameSeekRequestId = 0;
+    quint64 m_activeFrameSeekRequestId = 0;
+    quint64 m_activeSeekFirstVideoFrameSerial = 0;
+    qint64 m_activeSeekDeliveredStartTimeUs = -1;
+    qint64 m_activeSeekDeliveredNormalizedTimeUs = -1;
+    qint64 m_activeSeekDeliveredUiFrameNumber = 0;
     qint64 m_activeExportUiFrameNumber = 0;
     qint64 m_activeSequenceStartUiFrame = 0;
     qint64 m_activeSequenceEndUiFrame = 0;
@@ -425,6 +493,13 @@ private:
     qint64 m_indexedFileLastModifiedMs = -1;
     bool m_isSeeking = false;
     bool m_isFrameSeekPending = false;
+    bool m_isFrameSeekDecodePulse = false;
+    bool m_isFrameSeekAudioSuppressed = false;
+    bool m_hasFrameSeekPositionReached = false;
+    bool m_hasFrameSeekTargetFrameDelivered = false;
+    bool m_isDKeyPressed = false;
+    bool m_isFKeyPressed = false;
+    bool m_isFrameStepContinuous = false;
     bool m_hasMedia = false;
     bool m_hasMediaInfo = false;
     bool m_isBuildingFrameIndex = false;
@@ -440,6 +515,9 @@ private:
     bool m_isStyleLoaded = false;
     bool m_isMediaUiVerificationPending = false;
     bool m_isTranscodeUiVerificationPending = false;
+    bool m_isFrameStepKeyVerificationPending = false;
+    bool m_isFrameDeliveryVerificationPending = false;
+    bool m_hasFrameDeliveryVerificationStarted = false;
     bool m_transcodeUiInitialStateValid = false;
     bool m_isPlaybackDiagnosticEnabled = false;
     float m_lastLoggedBufferProgress = -1.0F;
@@ -447,5 +525,11 @@ private:
     qint64 m_indexDiagnosticStartMs = -1;
     qint64 m_lastDiagnosticPositionNs = -1;
     qint64 m_lastDiagnosticVideoFrameNs = -1;
+#ifndef NDEBUG
+    QVector<qint64> m_frameDeliveryVerificationTargets;
+    qsizetype m_frameDeliveryVerificationIndex = 0;
+    qint64 m_frameStepSeekSubmissionCount = 0;
+    qint64 m_frameSeekPauseRequestCount = 0;
+#endif
     QElapsedTimer m_playbackDiagnosticClock;
 };
