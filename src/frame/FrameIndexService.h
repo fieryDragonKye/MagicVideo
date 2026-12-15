@@ -40,6 +40,9 @@ private slots:
     void handleTimeout();
 
 private:
+#ifdef VIDEOMAGIC_PLAYBACK_TEST_PROBE
+    friend class PlaybackBackendSmoke;
+#endif
     struct FrameTimestampCandidate
     {
         qint64 bestEffortTimestamp = std::numeric_limits<qint64>::min();
@@ -79,16 +82,23 @@ private:
     bool validateRequest(const QString &videoPath,
                          QString *absolutePath,
                          QString *errorMessage) const;
+    QByteArray cacheFingerprint(const QString &videoPath) const;
+    QString cacheFilePath(const QString &videoPath) const;
+    bool readCachedIndex(const QString &videoPath, const QByteArray &fingerprint,
+                         FrameIndex *frameIndex) const;
+    void writeCachedIndex(const FrameIndex &frameIndex, const QByteArray &fingerprint) const;
 
     QProcess *m_process = nullptr;
     QTimer *m_timeoutTimer = nullptr;
     QString m_ffprobePath;
+    QString m_cacheDirectory;
     QString m_activeVideoPath;
     QString m_pendingVideoPath;
     QString m_processErrorMessage;
     QString m_parseErrorMessage;
     QByteArray m_outputBuffer;
     QByteArray m_standardError;
+    QByteArray m_activeCacheFingerprint;
     QVector<FrameTimestampCandidate> m_frameCandidates;
     qint64 m_timeBaseNumerator = 0;
     qint64 m_timeBaseDenominator = 0;
@@ -98,5 +108,6 @@ private:
     quint64 m_activeRequestId = 0;
     quint64 m_pendingRequestId = 0;
     bool m_hasStreamInfo = false;
+    bool m_cacheDeliveryPending = false;
     StopReason m_stopReason = StopReason::None;
 };

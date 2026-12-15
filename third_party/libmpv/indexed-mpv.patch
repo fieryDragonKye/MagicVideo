@@ -1,0 +1,1643 @@
+diff --git a/player/command.c b/player/command.c
+index 0dea4bf..06f8b72 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -32,7 +32,9 @@
+ #include <subrandr/subrandr.h>
+ #endif
+ #include <libavutil/avstring.h>
++#include <libavutil/base64.h>
+ #include <libavutil/common.h>
++#include <libavutil/intreadwrite.h>
+ #include <libavutil/timecode.h>
+ 
+ #include "mpv_talloc.h"
+@@ -2698,6 +2700,167 @@ static int mp_property_vd_imgparams(void *ctx, struct m_property *prop,
+     return M_PROPERTY_UNAVAILABLE;
+ }
+ 
++static int mp_property_vm_cache(void *ctx, struct m_property *prop,
++                               int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    if (action == M_PROPERTY_GET_TYPE) {
++        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
++        return M_PROPERTY_OK;
++    }
++    if (action != M_PROPERTY_GET)
++        return M_PROPERTY_NOT_IMPLEMENTED;
++    struct mpv_node *node = arg;
++    node_init(node, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_int64(node, "frames", mpctx->vm_cache_count);
++    node_map_add_int64(node, "bytes", mpctx->vm_cache_bytes);
++    node_map_add_int64(node, "peak-bytes", mpctx->vm_cache_peak_bytes);
++    node_map_add_int64(node, "max-frames", 16);
++    node_map_add_int64(node, "max-bytes", 32 * 1024 * 1024);
++    node_map_add_int64(node, "file-id", mpctx->vm_cache_file_id);
++    node_map_add_int64(node, "source-stream-index", mpctx->vm_cache_stream);
++    node_map_add_int64(node, "epoch", mpctx->vm_cache_epoch);
++    node_map_add_int64(node, "hits", mpctx->vm_cache_hits);
++    node_map_add_int64(node, "misses", mpctx->vm_cache_misses);
++    node_map_add_int64(node, "evictions", mpctx->vm_cache_evictions);
++    return M_PROPERTY_OK;
++}
++
++static int mp_property_vm_source_index(void *ctx, struct m_property *prop,
++                                      int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    if (action == M_PROPERTY_GET_TYPE) {
++        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
++        return M_PROPERTY_OK;
++    }
++    if (action != M_PROPERTY_GET)
++        return M_PROPERTY_NOT_IMPLEMENTED;
++    struct sh_stream *stream = mpctx->vo_chain && mpctx->vo_chain->track
++        ? mpctx->vo_chain->track->stream : NULL;
++    bool valid = !mpctx->vm_index_failed && mpctx->playback_initialized && mpctx->playing && !mpctx->stop_play &&
++        mpctx->playing->id == mpctx->vm_index_file_id && stream &&
++        stream->ff_index == mpctx->vm_index_stream;
++    struct mpv_node *node = arg;
++    node_init(node, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_flag(node, "valid", valid);
++    node_map_add_flag(node, "progressive", true);
++    node_map_add_int64(node, "persistence-version", 1);
++    node_map_add_flag(node, "restored", valid && mpctx->vm_index_restored);
++    node_map_add_flag(node, "cache-rejected", valid && mpctx->vm_index_cache_rejected);
++    node_map_add_flag(node, "yielded", valid && mpctx->vm_index_yielded);
++    node_map_add_flag(node, "building", valid && mpctx->vm_index_building && mpctx->vm_ordinal_active);
++    node_map_add_flag(node, "building-flag", mpctx->vm_index_building);
++    node_map_add_flag(node, "ordinal-active", mpctx->vm_ordinal_active);
++    node_map_add_flag(node, "complete", valid && mpctx->vm_index_complete);
++    node_map_add_int64(node, "file-id", mpctx->vm_index_file_id);
++    node_map_add_int64(node, "source-stream-index", mpctx->vm_index_stream);
++    node_map_add_int64(node, "frames", mpctx->vm_index_count);
++    node_map_add_int64(node, "metadata-bytes", mpctx->vm_index_frames
++                       ? talloc_get_size(mpctx->vm_index_frames) : 0);
++    node_map_add_int64(node, "anchor-ordinal", mpctx->vm_index_anchor);
++    node_map_add_int64(node, "decoded-since-seek", mpctx->vm_index_decoded);
++    return M_PROPERTY_OK;
++}
++
++static bool vm_index_command_allowed(struct MPContext *mpctx, int64_t file_id,
++                                     int64_t stream_index);
++
++static int mp_property_vm_paused_frame(void *ctx, struct m_property *prop,
++                                      int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    if (action == M_PROPERTY_GET_TYPE) {
++        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
++        return M_PROPERTY_OK;
++    }
++    if (action != M_PROPERTY_GET)
++        return M_PROPERTY_NOT_IMPLEMENTED;
++    struct sh_stream *stream = mpctx->vo_chain && mpctx->vo_chain->track
++        ? mpctx->vo_chain->track->stream : NULL;
++    if (!mpctx->playing || !stream ||
++        !vm_index_command_allowed(mpctx, mpctx->playing->id, stream->ff_index) ||
++        mpctx->seek.type != MPSEEK_NONE || mpctx->hrseek_active)
++        return M_PROPERTY_UNAVAILABLE;
++    struct mp_image *image = vo_get_current_frame(mpctx->video_out);
++    if (!image)
++        return M_PROPERTY_UNAVAILABLE;
++    if (!image->vm_packet_valid || image->vm_packet_pos < 0 || image->hwctx ||
++        !isfinite(image->pts) || image->pts == MP_NOPTS_VALUE)
++    {
++        talloc_free(image);
++        return M_PROPERTY_UNAVAILABLE;
++    }
++    struct mpv_node *node = arg;
++    node_init(node, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_int64(node, "file-id", mpctx->playing->id);
++    node_map_add_int64(node, "source-stream-index", stream->ff_index);
++    node_map_add_int64(node, "packet-pos", image->vm_packet_pos);
++    node_map_add_double(node, "media-pts", image->pts);
++    talloc_free(image);
++    return M_PROPERTY_OK;
++}
++
++static int mp_property_vm_submission(void *ctx, struct m_property *prop,
++                                     int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    if (action == M_PROPERTY_GET_TYPE) {
++        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
++        return M_PROPERTY_OK;
++    }
++    if (action != M_PROPERTY_GET)
++        return M_PROPERTY_NOT_IMPLEMENTED;
++
++    struct vo_vm_submission submission = {0};
++    if (mpctx->video_out)
++        submission = vo_vm_get_submission(mpctx->video_out);
++    submission.valid &= mpctx->playback_initialized && !mpctx->stop_play &&
++        mpctx->paused && mpctx->video_status < STATUS_EOF && mpctx->playing &&
++        submission.file_id == mpctx->playing->id;
++    struct mpv_node *node = arg;
++    node_init(node, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_flag(node, "valid", submission.valid);
++    node_map_add_int64(node, "generation", submission.generation);
++    node_map_add_int64(node, "file-id", submission.file_id);
++    node_map_add_int64(node, "request-id", submission.request_id);
++    node_map_add_int64(node, "frame-id", submission.frame_id);
++    if (submission.valid && submission.source_ordinal_valid) {
++        node_map_add_int64(node, "source-ordinal", submission.source_ordinal);
++        node_map_add_int64(node, "source-stream-index", submission.source_stream);
++    }
++    if (submission.valid)
++        node_map_add_double(node, "media-pts", submission.media_pts);
++    return M_PROPERTY_OK;
++}
++
++#ifdef VIDEOMAGIC_VM_TEST_FAILURES
++static int mp_property_vm_test_failure(void *ctx, struct m_property *prop,
++                                      int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    if (action == M_PROPERTY_GET_TYPE) {
++        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
++        return M_PROPERTY_OK;
++    }
++    if (action != M_PROPERTY_GET)
++        return M_PROPERTY_NOT_IMPLEMENTED;
++    if (!mpctx->video_out)
++        return M_PROPERTY_UNAVAILABLE;
++    struct vo_vm_test_state state = vo_vm_test_get_state(mpctx->video_out);
++    struct mpv_node *node = arg;
++    node_init(node, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_int64(node, "stage", state.stage);
++    node_map_add_int64(node, "injected", state.injected);
++    node_map_add_int64(node, "reported", state.reported);
++    node_map_add_int64(node, "generation", state.last.generation);
++    node_map_add_int64(node, "file-id", state.last.file_id);
++    node_map_add_int64(node, "request-id", state.last.request_id);
++    node_map_add_int64(node, "frame-id", state.last.frame_id);
++    return M_PROPERTY_OK;
++}
++#endif
++
+ static int mp_property_video_frame_info(void *ctx, struct m_property *prop,
+                                         int action, void *arg)
+ {
+@@ -4706,6 +4869,13 @@ static const struct m_property mp_properties_base[] = {
+     {"video-dec-params", mp_property_dec_imgparams},
+     {"video-params", mp_property_vd_imgparams},
+     {"video-frame-info", mp_property_video_frame_info},
++    {"videomagic-paused-frame", mp_property_vm_paused_frame},
++    {"videomagic-frame-submission", mp_property_vm_submission},
++    {"videomagic-source-index", mp_property_vm_source_index},
++    {"videomagic-frame-cache", mp_property_vm_cache},
++#ifdef VIDEOMAGIC_VM_TEST_FAILURES
++    {"videomagic-test-failure", mp_property_vm_test_failure},
++#endif
+     M_PROPERTY_ALIAS("video-format", "current-tracks/video/codec"),
+     M_PROPERTY_ALIAS("video-codec", "current-tracks/video/codec-desc"),
+     M_PROPERTY_ALIAS("dwidth", "video-out-params/dw"),
+@@ -5975,6 +6145,426 @@ static void cmd_seek(void *p)
+         mpctx->add_osd_seek_info |= OSD_SEEK_INFO_TEXT;
+ }
+ 
++static void cmd_vm_seek(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++    int64_t request_id = cmd->args[0].v.i64;
++    double target = cmd->args[1].v.d;
++    if (!mpctx->playback_initialized || !mpctx->paused || !mpctx->playing ||
++        !mpctx->video_out || strcmp(mpctx->video_out->driver->name, "gpu-next") ||
++        request_id <= 0 || !isfinite(target) || target < 0)
++    {
++        if (mpctx->video_out)
++            vo_vm_begin_request(mpctx->video_out, 0, 0);
++        cmd->success = false;
++        return;
++    }
++    queue_seek(mpctx, MPSEEK_ABSOLUTE, target, MPSEEK_EXACT, 0);
++    vo_vm_begin_request(mpctx->video_out, mpctx->playing->id, request_id);
++    node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_int64(&cmd->result, "file-id", mpctx->playing->id);
++    node_map_add_int64(&cmd->result, "request-id", request_id);
++}
++
++static void vm_seek_ordinal(void *p, bool bound)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++    int64_t request_id = cmd->args[0].v.i64;
++    int64_t ordinal = cmd->args[1].v.i64;
++    int64_t expected_file = bound ? cmd->args[2].v.i64 : 0;
++    int64_t expected_stream = bound ? cmd->args[3].v.i64 : -1;
++    mpctx->vm_index_building = false;
++    mpctx->vm_index_seeking = false;
++    struct sh_stream *stream = mpctx->vo_chain && mpctx->vo_chain->track
++        ? mpctx->vo_chain->track->stream : NULL;
++    struct vo_vm_submission previous = mpctx->video_out
++        ? vo_vm_get_submission(mpctx->video_out) : (struct vo_vm_submission){0};
++    bool reuse_forward = bound && mpctx->vm_ordinal_active &&
++        mpctx->vm_ordinal_bound && previous.valid && previous.source_ordinal_valid &&
++        previous.file_id == expected_file && previous.source_stream == expected_stream &&
++        mpctx->vm_ordinal_file_id == expected_file &&
++        mpctx->vm_ordinal_stream == expected_stream &&
++        ordinal == previous.source_ordinal + 1 &&
++        mpctx->seek.type == MPSEEK_NONE && mpctx->restart_complete &&
++        mpctx->video_status == STATUS_PLAYING && !mpctx->ao_chain &&
++        (mpctx->num_next_frames
++            ? mpctx->next_frames[0]->vm_ordinal_valid &&
++              mpctx->next_frames[0]->vm_source_ordinal == ordinal &&
++              mpctx->next_frames[0]->vm_source_stream == expected_stream
++            : mpctx->vm_ordinal_next == ordinal);
++    mpctx->vm_ordinal_active = false;
++    mpctx->vm_ordinal_bound = false;
++    if (!mpctx->playback_initialized || !mpctx->paused || !mpctx->playing ||
++        !mpctx->video_out || !mpctx->vo_chain || mpctx->lavfi ||
++        mpctx->opts->play_dir != 1 ||
++        mp_output_chain_deinterlace_active(mpctx->vo_chain->filter) ||
++        mpctx->opts->vf_settings ||
++        strcmp(mpctx->video_out->driver->name, "gpu-next") ||
++        request_id <= 0 || ordinal < 0 || ordinal > 1000 ||
++        (bound && (expected_file != mpctx->playing->id || !stream ||
++               expected_stream < 0 || expected_stream != stream->ff_index)))
++    {
++        if (mpctx->video_out)
++            vo_vm_begin_request(mpctx->video_out, 0, 0);
++        cmd->success = false;
++        return;
++    }
++    struct mp_image *cached = bound && previous.valid &&
++        previous.file_id == expected_file && previous.source_stream == expected_stream &&
++        mpctx->seek.type == MPSEEK_NONE && mpctx->restart_complete &&
++        mpctx->video_status == STATUS_PLAYING && !mpctx->ao_chain
++        ? vm_cache_find(mpctx, expected_file, expected_stream, ordinal) : NULL;
++    if (cached) {
++        for (int index = 0; index < mpctx->num_next_frames; index++)
++            mp_image_unrefp(&mpctx->next_frames[index]);
++        mpctx->next_frames[0] = cached;
++        mpctx->num_next_frames = 1;
++    }
++    if (reuse_forward || cached) {
++        mpctx->video_status = STATUS_SYNCING;
++        mpctx->restart_complete = false;
++        mpctx->hrseek_active = false;
++        mpctx->playback_pts = MP_NOPTS_VALUE;
++        mpctx->num_past_frames = 0;
++        mpctx->time_frame = 0;
++        mp_wakeup_core(mpctx);
++    } else {
++        queue_seek(mpctx, MPSEEK_ABSOLUTE, 0, MPSEEK_VERY_EXACT, 0);
++        mpctx->vm_ordinal_next = 0;
++    }
++    mpctx->vm_ordinal_target = ordinal;
++    mpctx->vm_ordinal_active = true;
++    mpctx->vm_ordinal_bound = bound;
++    mpctx->vm_ordinal_file_id = mpctx->playing->id;
++    mpctx->vm_ordinal_stream = stream ? stream->ff_index : -1;
++    vo_vm_begin_request(mpctx->video_out, mpctx->playing->id, request_id);
++    if (reuse_forward || cached)
++        vo_vm_expect_next_frame(mpctx->video_out, ordinal, expected_stream);
++    node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_int64(&cmd->result, "file-id", mpctx->playing->id);
++    node_map_add_int64(&cmd->result, "request-id", request_id);
++}
++
++static void cmd_vm_seek_ordinal(void *p)
++{
++    vm_seek_ordinal(p, false);
++}
++
++static void cmd_vm_seek_ordinal_bound(void *p)
++{
++    vm_seek_ordinal(p, true);
++}
++
++static bool vm_index_command_allowed(struct MPContext *mpctx, int64_t file_id,
++                                     int64_t stream_index)
++{
++    struct sh_stream *stream = mpctx->vo_chain && mpctx->vo_chain->track
++        ? mpctx->vo_chain->track->stream : NULL;
++    return mpctx->playback_initialized && mpctx->paused && mpctx->playing &&
++        !mpctx->stop_play && mpctx->video_out && mpctx->vo_chain && !mpctx->lavfi &&
++        mpctx->opts->play_dir == 1 && !mpctx->opts->vf_settings &&
++        !mp_output_chain_deinterlace_active(mpctx->vo_chain->filter) &&
++        !strcmp(mpctx->video_out->driver->name, "gpu-next") &&
++        mpctx->playing->id == file_id && stream && stream_index >= 0 &&
++        stream->ff_index == stream_index;
++}
++
++static void cmd_vm_export_source_index(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++    int64_t file_id = cmd->args[0].v.i64;
++    int64_t stream_index = cmd->args[1].v.i64;
++    if (!vm_index_command_allowed(mpctx, file_id, stream_index) ||
++        mpctx->vm_index_file_id != file_id || mpctx->vm_index_stream != stream_index ||
++        mpctx->vm_index_failed || mpctx->vm_index_building ||
++        mpctx->vm_index_count <= 0 || mpctx->vm_index_count > 1000000)
++    {
++        cmd->success = false;
++        return;
++    }
++    size_t size = 24 + (size_t)mpctx->vm_index_count * 24;
++    node_init(&cmd->result, MPV_FORMAT_BYTE_ARRAY, NULL);
++    struct mpv_byte_array *bytes = cmd->result.u.ba;
++    bytes->data = talloc_zero_size(bytes, size);
++    bytes->size = size;
++    uint8_t *data = bytes->data;
++    memcpy(data, "VMPSIDX1", 8);
++    AV_WB32(data + 8, mpctx->vm_index_count);
++    data[12] = mpctx->vm_index_complete;
++    AV_WB64(data + 16, stream_index);
++    for (int index = 0; index < mpctx->vm_index_count; index++) {
++        struct vm_source_frame entry = mpctx->vm_index_frames[index];
++        uint64_t bits;
++        memcpy(&bits, &entry.pts, sizeof(bits));
++        AV_WB64(data + 24 + index * 24, bits);
++        AV_WB64(data + 32 + index * 24, entry.packet_pos);
++        data[40 + index * 24] = entry.keyframe;
++    }
++}
++
++static void cmd_vm_import_source_index(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++    int64_t file_id = cmd->args[0].v.i64;
++    int64_t stream_index = cmd->args[1].v.i64;
++    const char *encoded = cmd->args[2].v.s;
++    size_t encoded_size = strlen(encoded);
++    if (!vm_index_command_allowed(mpctx, file_id, stream_index) ||
++        mpctx->seek.type != MPSEEK_NONE || mpctx->hrseek_active ||
++        mpctx->vm_ordinal_active || mpctx->vm_index_building ||
++        (mpctx->vm_index_file_id == file_id && mpctx->vm_index_count > 0) ||
++        encoded_size < 64 || encoded_size > 32000032)
++    {
++        cmd->success = false;
++        return;
++    }
++    uint8_t *data = talloc_size(NULL, encoded_size * 3 / 4 + 3);
++    int size = av_base64_decode(data, encoded, encoded_size * 3 / 4 + 3);
++    uint32_t count = size >= 24 ? AV_RB32(data + 8) : 0;
++    bool valid = size >= 24 && !memcmp(data, "VMPSIDX1", 8) &&
++        count > 0 && count <= 1000000 && size == 24 + count * 24 &&
++        data[12] <= 1 && !data[13] && !data[14] && !data[15] &&
++        AV_RB64(data + 16) == stream_index;
++    struct vm_source_frame *frames = valid
++        ? talloc_array(mpctx, struct vm_source_frame, count) : NULL;
++    for (uint32_t index = 0; valid && index < count; index++) {
++        uint64_t bits = AV_RB64(data + 24 + index * 24);
++        double pts;
++        memcpy(&pts, &bits, sizeof(pts));
++        uint64_t packet = AV_RB64(data + 32 + index * 24);
++        uint8_t key = data[40 + index * 24];
++        valid = isfinite(pts) && pts != MP_NOPTS_VALUE && packet <= INT64_MAX &&
++            key <= 1 && (index > 0 || key == 1) &&
++            (index == 0 || pts >= frames[index - 1].pts);
++        for (int reserved = 17; valid && reserved < 24; reserved++)
++            valid = data[24 + index * 24 + reserved] == 0;
++        if (valid)
++            frames[index] = (struct vm_source_frame){pts, packet, key};
++    }
++    if (!valid) {
++        talloc_free(frames);
++        talloc_free(data);
++        cmd->success = false;
++        return;
++    }
++    TA_FREEP(&mpctx->vm_index_frames);
++    mpctx->vm_index_frames = frames;
++    mpctx->vm_index_count = count;
++    mpctx->vm_index_complete = data[12];
++    mpctx->vm_index_failed = false;
++    mpctx->vm_index_restored = true;
++    mpctx->vm_index_cache_rejected = false;
++    mpctx->vm_index_yielded = true;
++    mpctx->vm_index_file_id = file_id;
++    mpctx->vm_index_stream = stream_index;
++    mpctx->vm_index_cursor = 0;
++    mpctx->vm_index_decoded = 0;
++    vm_cache_clear(mpctx);
++    talloc_free(data);
++    node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_int64(&cmd->result, "file-id", file_id);
++    node_map_add_int64(&cmd->result, "source-stream-index", stream_index);
++    node_map_add_int64(&cmd->result, "frames", count);
++}
++
++static void cmd_vm_build_source_index(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++    int64_t file_id = cmd->args[0].v.i64;
++    int64_t stream_index = cmd->args[1].v.i64;
++    if (!vm_index_command_allowed(mpctx, file_id, stream_index)) {
++        cmd->success = false;
++        return;
++    }
++    queue_seek(mpctx, MPSEEK_ABSOLUTE, 0, MPSEEK_VERY_EXACT, 0);
++    TA_FREEP(&mpctx->vm_index_frames);
++    mpctx->vm_index_count = 0;
++    mpctx->vm_index_complete = false;
++    mpctx->vm_index_failed = false;
++    mpctx->vm_index_restored = false;
++    mpctx->vm_index_cache_rejected = false;
++    mpctx->vm_index_cursor = 0;
++    mpctx->vm_index_limit = INT64_MAX;
++    mpctx->vm_index_target_packet = -1;
++    mpctx->vm_index_building = true;
++    mpctx->vm_index_file_id = file_id;
++    mpctx->vm_index_stream = stream_index;
++    mpctx->vm_index_decoded = 0;
++    mpctx->vm_ordinal_next = 0;
++    mpctx->vm_ordinal_target = INT64_MAX;
++    mpctx->vm_ordinal_file_id = file_id;
++    mpctx->vm_ordinal_stream = stream_index;
++    mpctx->vm_ordinal_active = true;
++    mpctx->vm_ordinal_bound = true;
++    node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_int64(&cmd->result, "file-id", file_id);
++    node_map_add_int64(&cmd->result, "source-stream-index", stream_index);
++}
++
++static void cmd_vm_extend_source_index(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++    int64_t file_id = cmd->args[0].v.i64;
++    int64_t stream_index = cmd->args[1].v.i64;
++    int64_t ordinal = cmd->args[2].v.i64;
++    int64_t packet_pos = cmd->args[3].v.i64;
++    double pts = cmd->args[4].v.d;
++    bool same = mpctx->vm_index_file_id == file_id &&
++        mpctx->vm_index_stream == stream_index;
++    if (!vm_index_command_allowed(mpctx, file_id, stream_index) ||
++        ordinal < -1 || ordinal >= 1000000 ||
++        (ordinal < 0 && (packet_pos < 0 || !isfinite(pts) || pts == MP_NOPTS_VALUE)) ||
++        (same && mpctx->vm_index_failed))
++    {
++        cmd->success = false;
++        return;
++    }
++    if (!same) {
++        TA_FREEP(&mpctx->vm_index_frames);
++        mpctx->vm_index_count = 0;
++        mpctx->vm_index_complete = false;
++        mpctx->vm_index_failed = false;
++        mpctx->vm_index_restored = false;
++    }
++    if (same && mpctx->vm_index_building) {
++        mpctx->vm_index_building = false;
++        mpctx->vm_index_yielded = true;
++        mpctx->vm_ordinal_active = false;
++    }
++    if (!mpctx->vm_index_complete &&
++        (ordinal < 0 || ordinal >= mpctx->vm_index_count))
++    {
++        int anchor = MPMAX(mpctx->vm_index_count - 1, 0);
++        while (anchor > 0 && !mpctx->vm_index_frames[anchor].keyframe)
++            anchor--;
++        queue_seek(mpctx, MPSEEK_ABSOLUTE,
++            mpctx->vm_index_count ? mpctx->vm_index_frames[anchor].pts : 0,
++            MPSEEK_VERY_EXACT, 0);
++        mpctx->vm_index_file_id = file_id;
++        mpctx->vm_index_stream = stream_index;
++        mpctx->vm_index_cursor = anchor;
++        mpctx->vm_index_anchor_pending = mpctx->vm_index_count > 0;
++        mpctx->vm_index_limit = ordinal >= 0 ? MPMIN(ordinal + 33, 1000000) : INT64_MAX;
++        mpctx->vm_index_target_packet = ordinal < 0 ? packet_pos : -1;
++        mpctx->vm_index_target_pts = pts;
++        mpctx->vm_index_building = true;
++        mpctx->vm_index_cache_rejected = false;
++        mpctx->vm_ordinal_file_id = file_id;
++        mpctx->vm_ordinal_stream = stream_index;
++        mpctx->vm_ordinal_next = anchor;
++        mpctx->vm_ordinal_target = INT64_MAX;
++        mpctx->vm_ordinal_active = true;
++        mpctx->vm_ordinal_bound = true;
++    }
++    node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_int64(&cmd->result, "file-id", file_id);
++    node_map_add_int64(&cmd->result, "source-stream-index", stream_index);
++}
++
++static void cmd_vm_find_indexed_frame(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++    int64_t file_id = cmd->args[0].v.i64;
++    int64_t stream_index = cmd->args[1].v.i64;
++    int64_t packet_pos = cmd->args[2].v.i64;
++    double pts = cmd->args[3].v.d;
++    if (!vm_index_command_allowed(mpctx, file_id, stream_index) ||
++        mpctx->vm_index_failed || mpctx->vm_index_building || mpctx->vm_index_file_id != file_id ||
++        mpctx->vm_index_stream != stream_index || packet_pos < 0 ||
++        !isfinite(pts) || pts == MP_NOPTS_VALUE)
++    {
++        cmd->success = false;
++        return;
++    }
++    int64_t ordinal = -1;
++    for (int frame_index = 0; frame_index < mpctx->vm_index_count; frame_index++) {
++        struct vm_source_frame *frame = &mpctx->vm_index_frames[frame_index];
++        if (frame->packet_pos != packet_pos || fabs(frame->pts - pts) >= 0.000001)
++            continue;
++        if (ordinal >= 0) {
++            cmd->success = false;
++            return;
++        }
++        ordinal = frame_index;
++    }
++    if (ordinal < 0) {
++        cmd->success = false;
++        return;
++    }
++    node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_int64(&cmd->result, "file-id", file_id);
++    node_map_add_int64(&cmd->result, "source-stream-index", stream_index);
++    node_map_add_int64(&cmd->result, "source-ordinal", ordinal);
++}
++
++static void cmd_vm_seek_indexed(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++    int64_t request_id = cmd->args[0].v.i64;
++    int64_t ordinal = cmd->args[1].v.i64;
++    int64_t file_id = cmd->args[2].v.i64;
++    int64_t stream_index = cmd->args[3].v.i64;
++    if (request_id <= 0 || ordinal < 0 || ordinal >= mpctx->vm_index_count ||
++        mpctx->vm_index_failed || mpctx->vm_index_building || mpctx->vm_index_file_id != file_id ||
++        mpctx->vm_index_stream != stream_index ||
++        !vm_index_command_allowed(mpctx, file_id, stream_index))
++    {
++        if (mpctx->video_out)
++            vo_vm_begin_request(mpctx->video_out, 0, 0);
++        cmd->success = false;
++        return;
++    }
++    int anchor = ordinal;
++    while (anchor > 0 && !mpctx->vm_index_frames[anchor].keyframe)
++        anchor--;
++    if (!mpctx->vm_index_frames[anchor].keyframe) {
++        cmd->success = false;
++        return;
++    }
++    queue_seek(mpctx, MPSEEK_ABSOLUTE, mpctx->vm_index_frames[anchor].pts,
++               MPSEEK_VERY_EXACT, 0);
++    mpctx->vm_index_anchor = anchor;
++    mpctx->vm_index_anchor_pending = true;
++    mpctx->vm_index_decoded = 0;
++    mpctx->vm_index_seeking = true;
++    mpctx->vm_index_request_id = request_id;
++    mpctx->vm_ordinal_next = anchor;
++    mpctx->vm_ordinal_target = ordinal;
++    mpctx->vm_ordinal_file_id = file_id;
++    mpctx->vm_ordinal_stream = stream_index;
++    mpctx->vm_ordinal_active = true;
++    mpctx->vm_ordinal_bound = true;
++    vo_vm_begin_request(mpctx->video_out, file_id, request_id);
++    node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
++    node_map_add_int64(&cmd->result, "file-id", file_id);
++    node_map_add_int64(&cmd->result, "request-id", request_id);
++    node_map_add_int64(&cmd->result, "anchor-ordinal", anchor);
++}
++
++#ifdef VIDEOMAGIC_VM_TEST_FAILURES
++static void cmd_vm_test_failure(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++    int stage = cmd->args[0].v.i;
++    if (!mpctx->playback_initialized || !mpctx->paused || !mpctx->video_out ||
++        strcmp(mpctx->video_out->driver->name, "gpu-next"))
++    {
++        cmd->success = false;
++        return;
++    }
++    vo_vm_test_set_failure(mpctx->video_out, stage);
++}
++#endif
++
+ static void cmd_revert_seek(void *p)
+ {
+     struct mp_cmd_ctx *cmd = p;
+@@ -7453,6 +8043,77 @@ static void cmd_notify_property(void *p)
+ #define OPT_BASE_STRUCT struct mp_cmd_arg
+ 
+ const struct mp_cmd_def mp_cmds[] = {
++    { "videomagic-export-source-index", cmd_vm_export_source_index,
++        {
++            {"expected-file-id", OPT_INT64(v.i64)},
++            {"expected-stream-index", OPT_INT64(v.i64)},
++        },
++    },
++    { "videomagic-import-source-index", cmd_vm_import_source_index,
++        {
++            {"expected-file-id", OPT_INT64(v.i64)},
++            {"expected-stream-index", OPT_INT64(v.i64)},
++            {"snapshot", OPT_STRING(v.s)},
++        },
++    },
++    { "videomagic-extend-source-index", cmd_vm_extend_source_index,
++        {
++            {"expected-file-id", OPT_INT64(v.i64)},
++            {"expected-stream-index", OPT_INT64(v.i64)},
++            {"through-ordinal", OPT_INT64(v.i64)},
++            {"packet-pos", OPT_INT64(v.i64)},
++            {"media-pts", OPT_DOUBLE(v.d)},
++        },
++    },
++    { "videomagic-find-indexed-frame", cmd_vm_find_indexed_frame,
++        {
++            {"expected-file-id", OPT_INT64(v.i64)},
++            {"expected-stream-index", OPT_INT64(v.i64)},
++            {"packet-pos", OPT_INT64(v.i64)},
++            {"media-pts", OPT_DOUBLE(v.d)},
++        },
++    },
++    { "videomagic-build-source-index", cmd_vm_build_source_index,
++        {
++            {"expected-file-id", OPT_INT64(v.i64)},
++            {"expected-stream-index", OPT_INT64(v.i64)},
++        },
++    },
++    { "videomagic-seek-indexed-bound", cmd_vm_seek_indexed,
++        {
++            {"request-id", OPT_INT64(v.i64)},
++            {"source-ordinal", OPT_INT64(v.i64)},
++            {"expected-file-id", OPT_INT64(v.i64)},
++            {"expected-stream-index", OPT_INT64(v.i64)},
++        },
++    },
++    { "videomagic-seek-ordinal-bound", cmd_vm_seek_ordinal_bound,
++        {
++            {"request-id", OPT_INT64(v.i64)},
++            {"source-ordinal", OPT_INT64(v.i64)},
++            {"expected-file-id", OPT_INT64(v.i64)},
++            {"expected-stream-index", OPT_INT64(v.i64)},
++        },
++    },
++    { "videomagic-seek-ordinal", cmd_vm_seek_ordinal,
++        {
++            {"request-id", OPT_INT64(v.i64)},
++            {"source-ordinal", OPT_INT64(v.i64)},
++        },
++    },
++#ifdef VIDEOMAGIC_VM_TEST_FAILURES
++    { "videomagic-test-failure", cmd_vm_test_failure,
++        {
++            {"stage", OPT_CHOICE(v.i, {"none", 0}, {"render", 1}, {"submit", 2})},
++        },
++    },
++#endif
++    { "videomagic-seek", cmd_vm_seek,
++        {
++            {"request-id", OPT_INT64(v.i64)},
++            {"target", OPT_TIME(v.d)},
++        },
++    },
+     { "ignore", cmd_ignore, .is_ignore = true, .is_noisy = true, },
+ 
+     { "seek", cmd_seek,
+@@ -8071,6 +8732,30 @@ void command_init(struct MPContext *mpctx)
+ static void command_event(struct MPContext *mpctx, int event, void *arg)
+ {
+     struct command_ctx *ctx = mpctx->command_ctx;
++    if (mpctx->video_out && (event == MPV_EVENT_START_FILE ||
++        event == MPV_EVENT_END_FILE || event == MPV_EVENT_VIDEO_RECONFIG))
++    {
++        bool continue_index = event == MPV_EVENT_VIDEO_RECONFIG &&
++            mpctx->vm_index_building && mpctx->vm_ordinal_active &&
++            vm_index_command_allowed(mpctx, mpctx->vm_index_file_id,
++                                     mpctx->vm_index_stream);
++        bool continue_indexed_seek = event == MPV_EVENT_VIDEO_RECONFIG &&
++            mpctx->vm_index_seeking && mpctx->vm_index_complete &&
++            mpctx->vm_ordinal_active && mpctx->vm_ordinal_bound &&
++            mpctx->vm_index_request_id > 0 &&
++            mpctx->vm_ordinal_file_id == mpctx->vm_index_file_id &&
++            mpctx->vm_ordinal_stream == mpctx->vm_index_stream &&
++            vm_index_command_allowed(mpctx, mpctx->vm_index_file_id,
++                                     mpctx->vm_index_stream);
++        if (!continue_index && !continue_indexed_seek &&
++            (mpctx->vm_index_building || mpctx->vm_index_seeking))
++            MP_WARN(mpctx, "VM_INDEX_CANCEL event=%d count=%d\n", event,
++                    mpctx->vm_index_count);
++        if (!continue_index && !continue_indexed_seek)
++            mpctx->vm_ordinal_active = false;
++        if (!continue_indexed_seek)
++            vo_vm_begin_request(mpctx->video_out, 0, 0);
++    }
+ 
+     if (event == MPV_EVENT_START_FILE) {
+         ctx->last_seek_pts = MP_NOPTS_VALUE;
+diff --git a/player/core.h b/player/core.h
+index f17a8a9..2f51987 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -36,6 +36,12 @@
+ 
+ // definitions used internally by the core player code
+ 
++struct vm_source_frame {
++    double pts;
++    int64_t packet_pos;
++    bool keyframe;
++};
++
+ enum stop_play_reason {
+     KEEP_PLAYING = 0,   // playback of a file is actually going on
+                         // must be 0, numeric values of others do not matter
+@@ -341,6 +347,42 @@ typedef struct MPContext {
+     int num_next_frames;
+     struct mp_image *saved_frame;   // for hrseek_lastframe and hrseek_backstep
+ 
++    bool vm_ordinal_active;
++    bool vm_ordinal_bound;
++    int64_t vm_ordinal_file_id;
++    int vm_ordinal_stream;
++    int64_t vm_ordinal_target;
++    int64_t vm_ordinal_next;
++    struct vm_source_frame *vm_index_frames;
++    int vm_index_count;
++    bool vm_index_building;
++    bool vm_index_complete;
++    bool vm_index_failed;
++    bool vm_index_restored;
++    bool vm_index_cache_rejected;
++    bool vm_index_yielded;
++    int vm_index_cursor;
++    int64_t vm_index_limit;
++    int64_t vm_index_target_packet;
++    double vm_index_target_pts;
++    bool vm_index_seeking;
++    bool vm_index_anchor_pending;
++    int64_t vm_index_file_id;
++    int64_t vm_index_request_id;
++    int vm_index_stream;
++    int vm_index_anchor;
++    int vm_index_decoded;
++    struct mp_image *vm_cache_frames[16];
++    int vm_cache_count;
++    size_t vm_cache_bytes;
++    size_t vm_cache_peak_bytes;
++    int64_t vm_cache_file_id;
++    int vm_cache_stream;
++    int64_t vm_cache_epoch;
++    int64_t vm_cache_hits;
++    int64_t vm_cache_misses;
++    int64_t vm_cache_evictions;
++
+     enum playback_status video_status, audio_status;
+     bool restart_complete;
+     int play_dir;
+@@ -671,6 +713,9 @@ void update_osd_msg(struct MPContext *mpctx);
+ bool update_subtitles(struct MPContext *mpctx, double video_pts);
+ 
+ // video.c
++void vm_cache_clear(struct MPContext *mpctx);
++struct mp_image *vm_cache_find(struct MPContext *mpctx, int64_t file_id,
++                               int stream, int64_t ordinal);
+ void reset_video_state(struct MPContext *mpctx);
+ int init_video_decoder(struct MPContext *mpctx, struct track *track);
+ void reinit_video_chain(struct MPContext *mpctx);
+diff --git a/player/playloop.c b/player/playloop.c
+index d899fba..87594f5 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -169,6 +169,11 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+ 
+     bool internal_paused = get_internal_paused(mpctx);
+     if (internal_paused != mpctx->paused) {
++        mpctx->vm_ordinal_active = false;
++        mpctx->vm_index_building = false;
++        mpctx->vm_index_seeking = false;
++        mpctx->vm_index_yielded = false;
++        vm_cache_clear(mpctx);
+         mpctx->paused = internal_paused;
+ 
+         if (mpctx->ao) {
+@@ -454,6 +459,13 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
+ void queue_seek(struct MPContext *mpctx, enum seek_type type, double amount,
+                 enum seek_precision exact, int flags)
+ {
++    vm_cache_clear(mpctx);
++    mpctx->vm_ordinal_active = false;
++    mpctx->vm_index_building = false;
++    mpctx->vm_index_seeking = false;
++    mpctx->vm_index_yielded = false;
++    if (mpctx->video_out)
++        vo_vm_begin_request(mpctx->video_out, 0, 0);
+     struct seek_params *seek = &mpctx->seek;
+ 
+     mp_wakeup_core(mpctx);
+diff --git a/player/video.c b/player/video.c
+index 820bbfb..74a0a76 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -35,6 +35,8 @@
+ #include "audio/out/ao.h"
+ #include "audio/format.h"
+ #include "demux/demux.h"
++#include "demux/stheader.h"
++#include "common/playlist.h"
+ #include "stream/stream.h"
+ #include "sub/osd.h"
+ #include "video/hwdec.h"
+@@ -62,6 +64,25 @@ static const char av_desync_help_text[] =
+ "Consider trying `--profile=fast` and/or `--hwdec=auto` as they may help.\n"
+ "\n";
+ 
++static int vm_reject_restored_index(struct MPContext *mpctx, struct mp_image *image)
++{
++    mpctx->vm_ordinal_active = false;
++    mpctx->vm_index_building = false;
++    mpctx->vm_index_seeking = false;
++    mpctx->vm_index_complete = false;
++    mpctx->vm_index_restored = false;
++    mpctx->vm_index_yielded = false;
++    mpctx->vm_index_cache_rejected = true;
++    mpctx->vm_index_anchor_pending = false;
++    TA_FREEP(&mpctx->vm_index_frames);
++    mpctx->vm_index_count = 0;
++    vm_cache_clear(mpctx);
++    vo_vm_begin_request(mpctx->video_out, 0, 0);
++    talloc_free(image);
++    queue_seek(mpctx, MPSEEK_ABSOLUTE, 0, MPSEEK_VERY_EXACT, 0);
++    return VD_PROGRESS;
++}
++
+ static bool recreate_video_filters(struct MPContext *mpctx)
+ {
+     struct MPOpts *opts = mpctx->opts;
+@@ -71,8 +92,89 @@ static bool recreate_video_filters(struct MPContext *mpctx)
+     return mp_output_chain_update_filters(vo_c->filter, opts->vf_settings);
+ }
+ 
++static void vm_cache_remove_first(struct MPContext *mpctx)
++{
++    mpctx->vm_cache_bytes -= mp_image_approx_byte_size(mpctx->vm_cache_frames[0]);
++    mp_image_unrefp(&mpctx->vm_cache_frames[0]);
++    mpctx->vm_cache_count--;
++    memmove(mpctx->vm_cache_frames, mpctx->vm_cache_frames + 1,
++            mpctx->vm_cache_count * sizeof(mpctx->vm_cache_frames[0]));
++    mpctx->vm_cache_frames[mpctx->vm_cache_count] = NULL;
++}
++
++void vm_cache_clear(struct MPContext *mpctx)
++{
++    while (mpctx->vm_cache_count)
++        vm_cache_remove_first(mpctx);
++    mpctx->vm_cache_file_id = 0;
++    mpctx->vm_cache_stream = -1;
++    mpctx->vm_cache_epoch++;
++}
++
++struct mp_image *vm_cache_find(struct MPContext *mpctx, int64_t file_id,
++                               int stream, int64_t ordinal)
++{
++    if (mpctx->vm_cache_file_id == file_id && mpctx->vm_cache_stream == stream) {
++        for (int index = 0; index < mpctx->vm_cache_count; index++) {
++            struct mp_image *image = mpctx->vm_cache_frames[index];
++            if (image->vm_source_ordinal == ordinal) {
++                struct mp_image *copy = mp_image_new_ref(image);
++                if (copy) {
++                    mpctx->vm_cache_hits++;
++                    return copy;
++                }
++            }
++        }
++    }
++    mpctx->vm_cache_misses++;
++    return NULL;
++}
++
++static void vm_cache_store(struct MPContext *mpctx, struct mp_image *image)
++{
++    const size_t limit = 32 * 1024 * 1024;
++    if (!mpctx->vm_ordinal_bound || !image->vm_ordinal_valid || image->hwctx ||
++        (image->fmt.flags & MP_IMGFLAG_HWACCEL) || image->icc_profile ||
++        image->a53_cc || image->dovi || image->film_grain || image->num_ff_side_data ||
++        image->vm_source_ordinal + 16 <= mpctx->vm_ordinal_target)
++        return;
++    int allocation = mp_image_get_alloc_size(image->imgfmt, image->w, image->h,
++                                              MP_IMAGE_BYTE_ALIGN);
++    if (allocation < 0)
++        return;
++    size_t charge = sizeof(*image) + (size_t)allocation + MP_IMAGE_BYTE_ALIGN;
++    if (charge > limit)
++        return;
++    if (mpctx->vm_cache_file_id != mpctx->vm_ordinal_file_id ||
++        mpctx->vm_cache_stream != mpctx->vm_ordinal_stream)
++        vm_cache_clear(mpctx);
++    for (int index = 0; index < mpctx->vm_cache_count; index++) {
++        if (mpctx->vm_cache_frames[index]->vm_source_ordinal == image->vm_source_ordinal)
++            return;
++    }
++    while (mpctx->vm_cache_count && (mpctx->vm_cache_count == 16 ||
++                                   mpctx->vm_cache_bytes + charge > limit)) {
++        vm_cache_remove_first(mpctx);
++        mpctx->vm_cache_evictions++;
++    }
++    struct mp_image *copy = mp_image_new_copy(image);
++    if (!copy)
++        return;
++    size_t actual = mp_image_approx_byte_size(copy);
++    if (actual != charge) {
++        talloc_free(copy);
++        return;
++    }
++    mpctx->vm_cache_file_id = mpctx->vm_ordinal_file_id;
++    mpctx->vm_cache_stream = mpctx->vm_ordinal_stream;
++    mpctx->vm_cache_frames[mpctx->vm_cache_count++] = copy;
++    mpctx->vm_cache_bytes += actual;
++    mpctx->vm_cache_peak_bytes = MPMAX(mpctx->vm_cache_peak_bytes, mpctx->vm_cache_bytes);
++}
++
+ int reinit_video_filters(struct MPContext *mpctx)
+ {
++    vm_cache_clear(mpctx);
+     struct vo_chain *vo_c = mpctx->vo_chain;
+ 
+     if (!vo_c)
+@@ -161,6 +263,7 @@ static void vo_chain_uninit(struct vo_chain *vo_c)
+ 
+ void uninit_video_chain(struct MPContext *mpctx)
+ {
++    vm_cache_clear(mpctx);
+     if (mpctx->vo_chain) {
+         reset_video_state(mpctx);
+         vo_chain_uninit(mpctx->vo_chain);
+@@ -423,6 +526,9 @@ static int get_req_frames(struct MPContext *mpctx, bool eof)
+     // On EOF, drain all frames.
+     if (eof)
+         return 1;
++    if (mpctx->vm_ordinal_active && mpctx->vm_index_seeking &&
++        mpctx->vm_ordinal_next >= mpctx->vm_index_count)
++        return 1;
+ 
+     if (!use_video_lookahead(mpctx))
+         return 1;
+@@ -491,6 +597,14 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
+         hrseek = false;
+     }
+ 
++    if (mpctx->vm_ordinal_active && mpctx->seek.type != MPSEEK_NONE)
++        return VD_WAIT;
++    if (mpctx->vm_index_yielded)
++        return VD_WAIT;
++    if (mpctx->vm_ordinal_active && mpctx->vm_index_seeking &&
++        mpctx->vm_ordinal_next >= mpctx->vm_index_count)
++        return have_new_frame(mpctx, true) ? VD_NEW_FRAME : VD_WAIT;
++
+     if (have_new_frame(mpctx, false))
+         return VD_NEW_FRAME;
+ 
+@@ -513,6 +627,137 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
+             return VD_ERROR;
+         }
+         if (img) {
++            img->vm_ordinal_valid = false;
++            if (mpctx->vm_ordinal_active) {
++                struct sh_stream *stream = vo_c->track ? vo_c->track->stream : NULL;
++                if (mpctx->vm_ordinal_bound &&
++                    (!mpctx->playing || mpctx->playing->id != mpctx->vm_ordinal_file_id ||
++                     !stream || stream->ff_index != mpctx->vm_ordinal_stream))
++                {
++                    mpctx->vm_ordinal_active = false;
++                    vo_vm_begin_request(mpctx->video_out, 0, 0);
++                    talloc_free(img);
++                    return VD_ERROR;
++                }
++                if (mpctx->vm_index_building) {
++                    if (!img->vm_packet_valid || img->hwctx || !isfinite(img->pts) ||
++                        mpctx->vm_index_count >= 1000000 ||
++                        (mpctx->vm_index_count == 0 &&
++                         !img->vm_packet_keyframe))
++                    {
++                        if (mpctx->vm_index_restored)
++                            return vm_reject_restored_index(mpctx, img);
++                        MP_WARN(mpctx, "VM_INDEX_REJECT count=%d packet=%d pos=%"PRId64
++                            " key=%d hw=%d pts=%.9f\n", mpctx->vm_index_count,
++                            img->vm_packet_valid, img->vm_packet_pos,
++                            img->vm_packet_keyframe, img->hwctx != NULL, img->pts);
++                        mpctx->vm_index_building = false;
++                        mpctx->vm_index_failed = true;
++                        mpctx->vm_ordinal_active = false;
++                        talloc_free(img);
++                        return VD_ERROR;
++                    }
++                    struct vm_source_frame entry = {
++                        .pts = img->pts, .packet_pos = img->vm_packet_pos,
++                        .keyframe = img->vm_packet_keyframe,
++                    };
++                    if (mpctx->vm_index_cursor < mpctx->vm_index_count) {
++                        struct vm_source_frame expected =
++                            mpctx->vm_index_frames[mpctx->vm_index_cursor];
++                        bool matches = entry.packet_pos == expected.packet_pos &&
++                            fabs(entry.pts - expected.pts) < 0.000001 &&
++                            entry.keyframe == expected.keyframe;
++                        if (mpctx->vm_index_anchor_pending && !matches &&
++                            entry.pts <= expected.pts)
++                        {
++                            talloc_free(img);
++                            return VD_PROGRESS;
++                        }
++                        if (!matches) {
++                            if (mpctx->vm_index_restored)
++                                return vm_reject_restored_index(mpctx, img);
++                            mpctx->vm_index_failed = true;
++                            mpctx->vm_index_building = false;
++                            mpctx->vm_ordinal_active = false;
++                            talloc_free(img);
++                            return VD_ERROR;
++                        }
++                        mpctx->vm_index_anchor_pending = false;
++                    } else {
++                        MP_TARRAY_APPEND(mpctx, mpctx->vm_index_frames,
++                                         mpctx->vm_index_count, entry);
++                    }
++                    mpctx->vm_index_cursor++;
++                    if (mpctx->vm_index_target_packet >= 0 &&
++                        entry.packet_pos == mpctx->vm_index_target_packet &&
++                        fabs(entry.pts - mpctx->vm_index_target_pts) < 0.000001)
++                    {
++                        mpctx->vm_index_limit = MPMIN(mpctx->vm_index_count + 32, 1000000);
++                        mpctx->vm_index_target_packet = -1;
++                    }
++                    if (mpctx->vm_index_count >= mpctx->vm_index_limit) {
++                        mpctx->vm_index_building = false;
++                        mpctx->vm_index_yielded = true;
++                        mpctx->vm_ordinal_active = false;
++                    }
++                    talloc_free(img);
++                    return VD_PROGRESS;
++                }
++                if (mpctx->vm_index_seeking) {
++                    mpctx->vm_index_decoded++;
++                    if (!img->vm_packet_valid || img->hwctx || !isfinite(img->pts) ||
++                        mpctx->vm_index_file_id != mpctx->vm_ordinal_file_id ||
++                        mpctx->vm_index_stream != mpctx->vm_ordinal_stream ||
++                        mpctx->vm_ordinal_next >= mpctx->vm_index_count)
++                    {
++                        if (mpctx->vm_index_restored)
++                            return vm_reject_restored_index(mpctx, img);
++                        mpctx->vm_index_seeking = false;
++                        mpctx->vm_ordinal_active = false;
++                        vo_vm_begin_request(mpctx->video_out, 0, 0);
++                        talloc_free(img);
++                        return VD_ERROR;
++                    }
++                    struct vm_source_frame expected =
++                        mpctx->vm_index_frames[mpctx->vm_ordinal_next];
++                    bool matches = img->vm_packet_pos == expected.packet_pos &&
++                        fabs(img->pts - expected.pts) < 0.000001;
++                    if (mpctx->vm_index_anchor_pending && !matches &&
++                        img->pts <= expected.pts)
++                    {
++                        talloc_free(img);
++                        return VD_PROGRESS;
++                    }
++                    if (!matches) {
++                        if (mpctx->vm_index_restored)
++                            return vm_reject_restored_index(mpctx, img);
++                        mpctx->vm_index_seeking = false;
++                        mpctx->vm_ordinal_active = false;
++                        vo_vm_begin_request(mpctx->video_out, 0, 0);
++                        talloc_free(img);
++                        return VD_ERROR;
++                    }
++                    mpctx->vm_index_anchor_pending = false;
++                }
++                if (!mpctx->vm_index_seeking && mpctx->vm_ordinal_next == 0 &&
++                    (!isfinite(img->pts) || fabs(img->pts) > 0.00001))
++                {
++                    MP_WARN(mpctx, "VM_CACHE_ORIGIN_REJECT pts=%f target=%"PRId64" seek=%d status=%d\n",
++                            img->pts, mpctx->vm_ordinal_target, mpctx->seek.type, mpctx->video_status);
++                    mpctx->vm_ordinal_active = false;
++                    vo_vm_begin_request(mpctx->video_out, 0, 0);
++                    talloc_free(img);
++                    return VD_ERROR;
++                }
++                img->vm_source_ordinal = mpctx->vm_ordinal_next++;
++                img->vm_source_stream = stream ? stream->ff_index : -1;
++                img->vm_ordinal_valid = true;
++                vm_cache_store(mpctx, img);
++                if (img->vm_source_ordinal < mpctx->vm_ordinal_target) {
++                    talloc_free(img);
++                    return VD_PROGRESS;
++                }
++            }
+             double endpts = get_play_end_pts(mpctx);
+             if (endpts != MP_NOPTS_VALUE)
+                 endpts *= mpctx->play_dir;
+@@ -549,6 +794,11 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
+         mp_image_unrefp(&mpctx->saved_frame);
+ 
+     if (r == VD_EOF) {
++        if (mpctx->vm_index_building) {
++            mpctx->vm_index_building = false;
++            mpctx->vm_index_complete = mpctx->vm_index_count > 0;
++            mpctx->vm_ordinal_active = false;
++        }
+         // If hr-seek went past EOF, use the last frame.
+         if (mpctx->saved_frame)
+             add_new_frame(mpctx, mpctx->saved_frame);
+@@ -1256,6 +1506,12 @@ void write_video(struct MPContext *mpctx)
+     mpctx->osd_force_update = true;
+     update_osd_msg(mpctx);
+ 
++    bool vm_bound_paused_target = mpctx->paused && mpctx->vm_ordinal_bound &&
++        mpctx->playing && mpctx->playing->id == mpctx->vm_ordinal_file_id &&
++        frame->frames[0]->vm_ordinal_valid &&
++        frame->frames[0]->vm_source_ordinal == mpctx->vm_ordinal_target &&
++        frame->frames[0]->vm_source_stream == mpctx->vm_ordinal_stream;
++
+     vo_queue_frame(vo, frame);
+ 
+     check_framedrop(mpctx, vo_c);
+@@ -1279,7 +1535,8 @@ void write_video(struct MPContext *mpctx)
+     // hr-seek past EOF -> returns last frame, but terminates playback. The
+     // early EOF is needed to trigger the exit before the next seek is executed.
+     // Always using early EOF breaks other cases, like images.
+-    if (logical_eof && !mpctx->num_next_frames && mpctx->ao_chain)
++    if (logical_eof && !mpctx->num_next_frames && mpctx->ao_chain &&
++        !vm_bound_paused_target)
+         mpctx->video_status = STATUS_EOF;
+ 
+     if (mpctx->video_status != STATUS_EOF) {
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+index ff6a22a..21a95a1 100644
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -746,6 +746,7 @@ static void init_avctx(struct mp_filter *vd)
+     avctx->codec_type = AVMEDIA_TYPE_VIDEO;
+     avctx->codec_id = lavc_codec->id;
+     avctx->pkt_timebase = ctx->codec_timebase;
++    avctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+ 
+     ctx->pic = av_frame_alloc();
+     if (!ctx->pic)
+@@ -1208,6 +1209,15 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+ 
+     mp_set_av_packet(ctx->avpkt, pkt, &ctx->codec_timebase);
+ 
++    av_buffer_unref(&ctx->avpkt->opaque_ref);
++    if (pkt && pkt->pos >= 0) {
++        ctx->avpkt->opaque_ref = av_buffer_alloc(sizeof(int64_t) * 2);
++        if (!ctx->avpkt->opaque_ref)
++            return AVERROR(ENOMEM);
++        int64_t identity[2] = {pkt->pos, pkt->keyframe};
++        memcpy(ctx->avpkt->opaque_ref->data, identity, sizeof(identity));
++    }
++
+     int ret = avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL);
+     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+         return ret;
+@@ -1274,6 +1284,11 @@ static int decode_frame(struct mp_filter *vd)
+     // data.
+     mp_assert(ctx->pic->buf[0]);
+ 
++    int64_t packet_identity[2] = {-1, 0};
++    if (ctx->pic->opaque_ref && ctx->pic->opaque_ref->size == sizeof(packet_identity))
++        memcpy(packet_identity, ctx->pic->opaque_ref->data, sizeof(packet_identity));
++    av_buffer_unref(&ctx->pic->opaque_ref);
++
+     struct mp_image *mpi = mp_image_from_av_frame(ctx->pic);
+     if (!mpi) {
+         av_frame_unref(ctx->pic);
+@@ -1292,6 +1307,9 @@ static int decode_frame(struct mp_filter *vd)
+     mpi->pts = mp_pts_from_av(ctx->pic->pts, &ctx->codec_timebase);
+     mpi->dts = mp_pts_from_av(ctx->pic->pkt_dts, &ctx->codec_timebase);
+     mpi->pkt_duration = mp_pts_from_av(ctx->pic->duration, &ctx->codec_timebase);
++    mpi->vm_packet_pos = packet_identity[0];
++    mpi->vm_packet_valid = packet_identity[0] >= 0;
++    mpi->vm_packet_keyframe = packet_identity[1] && (ctx->pic->flags & AV_FRAME_FLAG_KEY);
+ 
+     av_frame_unref(ctx->pic);
+ 
+diff --git a/video/mp_image.c b/video/mp_image.c
+index 0c177d5..7f3b196 100644
+--- a/video/mp_image.c
++++ b/video/mp_image.c
+@@ -540,6 +540,12 @@ void mp_image_copy_attributes(struct mp_image *dst, struct mp_image *src)
+     dst->pict_type = src->pict_type;
+     dst->fields = src->fields;
+     dst->pts = src->pts;
++    dst->vm_ordinal_valid = src->vm_ordinal_valid;
++    dst->vm_source_ordinal = src->vm_source_ordinal;
++    dst->vm_source_stream = src->vm_source_stream;
++    dst->vm_packet_valid = src->vm_packet_valid;
++    dst->vm_packet_keyframe = src->vm_packet_keyframe;
++    dst->vm_packet_pos = src->vm_packet_pos;
+     dst->dts = src->dts;
+     dst->pkt_duration = src->pkt_duration;
+     dst->params.vflip = src->params.vflip;
+diff --git a/video/mp_image.h b/video/mp_image.h
+index 5fe523d..4aa24bb 100644
+--- a/video/mp_image.h
++++ b/video/mp_image.h
+@@ -99,6 +99,12 @@ typedef struct mp_image {
+ 
+     /* only inside filter chain */
+     double pts;
++    bool vm_ordinal_valid;
++    int64_t vm_source_ordinal;
++    int64_t vm_source_stream;
++    bool vm_packet_valid;
++    bool vm_packet_keyframe;
++    int64_t vm_packet_pos;
+     /* only after decoder */
+     double dts, pkt_duration;
+     /* container reported FPS; can be incorrect, or 0 if unknown */
+diff --git a/video/out/vo.c b/video/out/vo.c
+index c75edbd..8b18876 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -171,6 +171,15 @@ struct vo_internal {
+     struct vo_frame *frame_queued;  // should be drawn next
+     int req_frames;                 // VO's requested value of num_frames
+     uint64_t current_frame_id;
++    struct vo_vm_submission vm_request;
++    struct vo_vm_submission vm_submission;
++    bool vm_armed;
++    bool vm_forward_pending;
++    int64_t vm_forward_ordinal;
++    int64_t vm_forward_stream;
++#ifdef VIDEOMAGIC_VM_TEST_FAILURES
++    struct vo_vm_test_state vm_test;
++#endif
+ 
+     double display_fps;
+     double reported_display_fps;
+@@ -694,6 +703,10 @@ void vo_control_async(struct vo *vo, int request, void *data)
+ static void forget_frames(struct vo *vo)
+ {
+     struct vo_internal *in = vo->in;
++    in->vm_request.generation++;
++    in->vm_submission = in->vm_request;
++    in->vm_armed = in->vm_request.request_id > 0;
++    in->vm_forward_pending = false;
+     in->hasframe = false;
+     in->hasframe_rendered = false;
+     in->drop_count = 0;
+@@ -878,8 +891,32 @@ void vo_queue_frame(struct vo *vo, struct vo_frame *frame)
+     mp_mutex_lock(&in->lock);
+     mp_assert(vo->config_ok && !in->frame_queued &&
+            (!in->current_frame || in->current_frame->num_vsyncs < 1));
++    if (in->vm_forward_pending) {
++        in->vm_forward_pending = false;
++        in->vm_armed = in->vm_request.request_id > 0 && frame->num_frames > 0 &&
++            frame->frames[0]->vm_ordinal_valid &&
++            frame->frames[0]->vm_source_ordinal == in->vm_forward_ordinal &&
++            frame->frames[0]->vm_source_stream == in->vm_forward_stream;
++    }
+     in->hasframe = true;
+     frame->frame_id = ++(in->current_frame_id);
++    frame->vm_submission = in->vm_request;
++    frame->vm_submission.frame_id = frame->frame_id;
++    if (frame->num_frames > 0) {
++        frame->vm_submission.source_ordinal_valid = frame->frames[0]->vm_ordinal_valid;
++        frame->vm_submission.source_ordinal = frame->frames[0]->vm_source_ordinal;
++        frame->vm_submission.source_stream = frame->frames[0]->vm_source_stream;
++    }
++    frame->vm_submission.valid = in->vm_armed;
++    if (in->vm_request.request_id > 0) {
++        MP_DBG(vo, "VM_RESUME_QUEUE gen=%llu req=%lld frame=%llu armed=%d paused=%d count=%d ordinal_valid=%d ordinal=%lld stream=%lld\n",
++               (unsigned long long)frame->vm_submission.generation,
++               (long long)frame->vm_submission.request_id,
++               (unsigned long long)frame->frame_id, in->vm_armed, in->paused,
++               frame->num_frames, frame->vm_submission.source_ordinal_valid,
++               (long long)frame->vm_submission.source_ordinal,
++               (long long)frame->vm_submission.source_stream);
++    }
+     in->frame_queued = frame;
+     in->wakeup_pts = frame->display_synced
+                    ? 0 : frame->pts + MPMAX(frame->duration, 0);
+@@ -913,7 +950,7 @@ static void wait_until(struct vo *vo, int64_t target)
+     mp_mutex_unlock(&in->lock);
+ }
+ 
+-static bool render_frame(struct vo *vo)
++static bool render_frame(struct vo *vo, bool *driver_paused)
+ {
+     struct vo_internal *in = vo->in;
+     struct vo_frame *frame = NULL;
+@@ -999,8 +1036,18 @@ static bool render_frame(struct vo *vo)
+         // timer instead, but possibly benefits from preparing a frame early.
+         bool can_queue = !in->frame_queued &&
+             (in->current_frame->num_vsyncs < 1 || !use_vsync);
++        bool sync_bound_pause = in->paused && !*driver_paused &&
++            frame->vm_submission.valid && frame->vm_submission.source_ordinal_valid &&
++            frame->vm_submission.file_id > 0 && frame->vm_submission.request_id > 0;
+         mp_mutex_unlock(&in->lock);
+ 
++        if (sync_bound_pause) {
++            vo->driver->control(vo, VOCTRL_PAUSE, NULL);
++            *driver_paused = true;
++            MP_DBG(vo, "VM_RESUME_PAUSE_BEFORE_DRAW req=%lld frame=%llu\n",
++                   (long long)frame->vm_submission.request_id,
++                   (unsigned long long)frame->frame_id);
++        }
+         if (can_queue)
+             wakeup_core(vo);
+ 
+@@ -1142,7 +1189,7 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+             break;
+         stats_event(in->stats, "iterations");
+         vo->driver->control(vo, VOCTRL_CHECK_EVENTS, NULL);
+-        bool working = render_frame(vo);
++        bool working = render_frame(vo, &vo_paused);
+         int64_t now = mp_time_ns();
+         int64_t wait_until = now + MP_TIME_S_TO_NS(working ? 0 : 1000);
+         bool wakeup_on_done = false;
+@@ -1227,6 +1274,11 @@ void vo_set_paused(struct vo *vo, bool paused)
+     struct vo_internal *in = vo->in;
+     mp_mutex_lock(&in->lock);
+     if (in->paused != paused) {
++        in->vm_request = (struct vo_vm_submission){
++            .generation = in->vm_request.generation + 1,
++        };
++        in->vm_submission = in->vm_request;
++        in->vm_armed = false;
+         in->paused = paused;
+         if (in->paused && in->dropped_frame) {
+             in->request_redraw = true;
+@@ -1450,6 +1502,109 @@ int vo_query_and_reset_events(struct vo *vo, int events)
+     return r;
+ }
+ 
++void vo_vm_begin_request(struct vo *vo, int64_t file_id, int64_t request_id)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    in->vm_request = (struct vo_vm_submission){
++        .generation = in->vm_request.generation + 1,
++        .file_id = file_id,
++        .request_id = request_id,
++    };
++    in->vm_submission = in->vm_request;
++    in->vm_armed = false;
++    in->vm_forward_pending = false;
++    mp_mutex_unlock(&in->lock);
++}
++
++void vo_vm_expect_next_frame(struct vo *vo, int64_t ordinal, int64_t stream)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    in->vm_forward_pending = in->vm_request.request_id > 0;
++    in->vm_forward_ordinal = ordinal;
++    in->vm_forward_stream = stream;
++    mp_mutex_unlock(&in->lock);
++}
++
++struct vo_vm_submission vo_vm_get_submission(struct vo *vo)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    struct vo_vm_submission submission = in->vm_submission;
++    mp_mutex_unlock(&in->lock);
++    return submission;
++}
++
++void vo_vm_record_submission(struct vo *vo, struct vo_vm_submission submission)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    if (in->vm_armed && submission.generation == in->vm_request.generation &&
++        submission.file_id == in->vm_request.file_id &&
++        submission.request_id == in->vm_request.request_id)
++    {
++        if (submission.valid && submission.frame_id > 0 &&
++            isfinite(submission.media_pts) && submission.media_pts != MP_NOPTS_VALUE)
++        {
++            in->vm_submission = submission;
++        } else {
++            in->vm_submission = in->vm_request;
++        }
++#ifdef VIDEOMAGIC_VM_TEST_FAILURES
++        if (in->vm_test.pending && !submission.valid &&
++            submission.generation == in->vm_test.last.generation &&
++            submission.file_id == in->vm_test.last.file_id &&
++            submission.request_id == in->vm_test.last.request_id &&
++            submission.frame_id == in->vm_test.last.frame_id)
++        {
++            in->vm_test.reported = in->vm_test.injected;
++            in->vm_test.pending = false;
++        }
++#endif
++        wakeup_core(vo);
++    }
++    mp_mutex_unlock(&in->lock);
++}
++
++#ifdef VIDEOMAGIC_VM_TEST_FAILURES
++void vo_vm_test_set_failure(struct vo *vo, int stage)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    in->vm_test.stage = stage;
++    in->vm_test.pending = false;
++    mp_mutex_unlock(&in->lock);
++    vo_redraw(vo);
++}
++
++struct vo_vm_test_state vo_vm_test_get_state(struct vo *vo)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    struct vo_vm_test_state state = in->vm_test;
++    mp_mutex_unlock(&in->lock);
++    return state;
++}
++
++bool vo_vm_test_fail(struct vo *vo, int stage, struct vo_vm_submission submission)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    bool fail = in->vm_armed && in->vm_test.stage == stage &&
++        submission.generation == in->vm_request.generation &&
++        submission.file_id == in->vm_request.file_id &&
++        submission.request_id == in->vm_request.request_id && submission.frame_id > 0;
++    if (fail) {
++        in->vm_test.injected++;
++        in->vm_test.last = submission;
++        in->vm_test.pending = true;
++    }
++    mp_mutex_unlock(&in->lock);
++    return fail;
++}
++#endif
++
+ struct mp_image *vo_get_current_frame(struct vo *vo)
+ {
+     struct vo_internal *in = vo->in;
+diff --git a/video/out/vo.h b/video/out/vo.h
+index a98b0f9..b0f8f0a 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -228,7 +228,38 @@ struct vo_extra {
+     void *wakeup_ctx;
+ };
+ 
++struct vo_vm_submission {
++    bool source_ordinal_valid;
++    int64_t source_ordinal;
++    int64_t source_stream;
++    uint64_t generation;
++    int64_t file_id;
++    int64_t request_id;
++    uint64_t frame_id;
++    double media_pts;
++    bool valid;
++};
++
++void vo_vm_begin_request(struct vo *vo, int64_t file_id, int64_t request_id);
++void vo_vm_expect_next_frame(struct vo *vo, int64_t ordinal, int64_t stream);
++struct vo_vm_submission vo_vm_get_submission(struct vo *vo);
++void vo_vm_record_submission(struct vo *vo, struct vo_vm_submission submission);
++
++#ifdef VIDEOMAGIC_VM_TEST_FAILURES
++struct vo_vm_test_state {
++    int stage;
++    uint64_t injected;
++    uint64_t reported;
++    bool pending;
++    struct vo_vm_submission last;
++};
++void vo_vm_test_set_failure(struct vo *vo, int stage);
++struct vo_vm_test_state vo_vm_test_get_state(struct vo *vo);
++bool vo_vm_test_fail(struct vo *vo, int stage, struct vo_vm_submission submission);
++#endif
++
+ struct vo_frame {
++    struct vo_vm_submission vm_submission;
+     // If > 0, realtime when frame should be shown, in mp_time_ns() units.
+     // If 0, present immediately.
+     int64_t pts;
+diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
+index 451c25e..e617d6e 100644
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -143,6 +143,8 @@ struct priv {
+     bool flush_cache;
+     bool frame_pending;
+     bool paused;
++    bool vm_report;
++    struct vo_vm_submission vm_pending;
+ 
+     pl_options pars;
+     struct m_config_cache *opts_cache;
+@@ -462,6 +464,7 @@ static void update_overlays(struct vo *vo, struct mp_osd_res res,
+ }
+ 
+ struct frame_priv {
++    struct vo_vm_submission vm_submission;
+     struct vo *vo;
+     struct osd_state subs;
+     uint64_t osd_sync;
+@@ -1071,6 +1074,9 @@ static void update_hook_opts_dynamic(struct priv *p, const struct pl_hook *hook,
+ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+ {
+     struct priv *p = vo->priv;
++    p->vm_report = frame->vm_submission.valid;
++    p->vm_pending = frame->vm_submission;
++    p->vm_pending.valid = false;
+     pl_options pars = p->pars;
+     pl_gpu gpu = p->gpu;
+     update_options(vo);
+@@ -1120,6 +1126,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+ 
+     // Push all incoming frames into the frame queue
+     for (int n = 0; n < frame->num_frames; n++) {
++        if (p->vm_report && p->paused && !can_interpolate && n > 0)
++            break;
+         int id = frame->frame_id + n;
+ 
+         if (p->want_reset) {
+@@ -1142,6 +1150,12 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+         struct frame_priv *fp = talloc_zero(mpi, struct frame_priv);
+         mpi->priv = fp;
+         fp->vo = vo;
++        fp->vm_submission = frame->vm_submission;
++        fp->vm_submission.frame_id = frame->frame_id + n;
++        fp->vm_submission.media_pts = mpi->pts;
++        fp->vm_submission.source_ordinal_valid = mpi->vm_ordinal_valid;
++        fp->vm_submission.source_ordinal = mpi->vm_source_ordinal;
++        fp->vm_submission.source_stream = mpi->vm_source_stream;
+ 
+         pl_queue_push(p->queue, &(struct pl_source_frame) {
+             .pts = mpi->pts,
+@@ -1469,6 +1483,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     stats_time_start(p->stats, "render");
+     bool render_ok = pl_render_image_mix(p->rr, &mix, &target, &params);
+     stats_time_end(p->stats, "render");
++#ifdef VIDEOMAGIC_VM_TEST_FAILURES
++    if (render_ok && p->vm_report && vo_vm_test_fail(vo, 1, p->vm_pending))
++        render_ok = false;
++#endif
+     if (!render_ok) {
+         MP_ERR(vo, "Failed rendering frame!\n");
+         goto done;
+@@ -1496,6 +1514,35 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     mp_mutex_unlock(&vo->params_mutex);
+ 
+     p->is_interpolated = pts_offset != 0 && mix.num_frames > 1;
++    if (p->vm_report) {
++        MP_DBG(vo, "VM_RESUME_RENDER gen=%llu req=%lld frame=%llu paused=%d interpolation=%d mix=%d last_id=%llu\n",
++               (unsigned long long)frame->vm_submission.generation,
++               (long long)frame->vm_submission.request_id,
++               (unsigned long long)frame->frame_id, p->paused, can_interpolate,
++               mix.num_frames, (unsigned long long)p->last_id);
++    }
++    if (p->vm_report && p->paused && !can_interpolate && mix.num_frames == 1) {
++        struct mp_image *actual_image = mix.frames[0]->user_data;
++        struct frame_priv *actual_frame = actual_image->priv;
++        struct vo_vm_submission actual = actual_frame->vm_submission;
++         MP_DBG(vo, "VM_RESUME_ACTUAL gen=%llu file=%lld req=%lld frame=%llu valid=%d ordinal_valid=%d ordinal=%lld stream=%lld expected_ordinal=%lld expected_stream=%lld\n",
++             (unsigned long long)actual.generation, (long long)actual.file_id,
++             (long long)actual.request_id, (unsigned long long)actual.frame_id,
++             actual.valid, actual.source_ordinal_valid, (long long)actual.source_ordinal,
++             (long long)actual.source_stream, (long long)frame->vm_submission.source_ordinal,
++             (long long)frame->vm_submission.source_stream);
++        if (actual.valid && actual.generation == frame->vm_submission.generation &&
++            actual.file_id == frame->vm_submission.file_id &&
++            actual.request_id == frame->vm_submission.request_id &&
++                        actual.frame_id == frame->frame_id &&
++                        (!frame->vm_submission.source_ordinal_valid ||
++                         (actual.source_ordinal_valid &&
++                            actual.source_ordinal == frame->vm_submission.source_ordinal &&
++                            actual.source_stream == frame->vm_submission.source_stream)))
++        {
++            p->vm_pending = actual;
++        }
++    }
+     valid = true;
+     // fall through
+ 
+@@ -1513,13 +1560,24 @@ static void flip_page(struct vo *vo)
+     struct priv *p = vo->priv;
+     struct ra_swapchain *sw = p->ra_ctx->swapchain;
+ 
++    bool vm_submitted = false;
+     if (p->frame_pending) {
+-        if (!pl_swapchain_submit_frame(p->sw))
++        vm_submitted = pl_swapchain_submit_frame(p->sw);
++#ifdef VIDEOMAGIC_VM_TEST_FAILURES
++        if (vm_submitted && p->vm_report && vo_vm_test_fail(vo, 2, p->vm_pending))
++            vm_submitted = false;
++#endif
++        if (!vm_submitted)
+             MP_ERR(vo, "Failed presenting frame!\n");
+         p->frame_pending = false;
+     }
+ 
+     sw->fns->swap_buffers(sw);
++    if (p->vm_report) {
++        p->vm_pending.valid &= vm_submitted;
++        vo_vm_record_submission(vo, p->vm_pending);
++        p->vm_report = false;
++    }
+ }
+ 
+ static void get_vsync(struct vo *vo, struct vo_vsync_info *info)

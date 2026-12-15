@@ -1,6 +1,7 @@
 # CMake 构建目录
 build/
 builds/
+dist/
 cmake-build-*/
 
 # CMake 生成文件
@@ -42,11 +43,14 @@ third_party/ffmpeg/*.zip
 Thumbs.db
 Desktop.ini
 
-# FFmpeg 二进制、下载包和临时目录
-third_party/ffmpeg/bin/*.exe
-third_party/ffmpeg/downloads/
-third_party/ffmpeg/staging/
-third_party/ffmpeg/*.zip
+# 本机引擎、实验工作区与个人调试入口
+/third_party/libmpv/indexed/
+/third_party/libmpv.7z
+/experiments/libmpv_player_poc/
+/.vscode/tasks.json
+/md.md
+__pycache__/
+*.pyc
 
 # 本地媒体测试文件
 tests/media/*.mp4

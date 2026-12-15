@@ -1,9 +1,18 @@
 #include "frame/FrameIndexService.h"
+#include "media/LocalFileFingerprint.h"
 
+#include <QBuffer>
+#include <QCryptographicHash>
+#include <QDataStream>
+#include <QDebug>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QProcess>
 #include <QStringList>
+#include <QSaveFile>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QtGlobal>
 
@@ -14,6 +23,12 @@
 namespace
 {
 constexpr qint64 kInvalidTimestamp = std::numeric_limits<qint64>::min();
+constexpr quint32 kCacheMagic = 0x564d4649;
+constexpr quint32 kCacheVersion = 1;
+constexpr quint32 kCacheMaximumFrames = 1000000;
+constexpr qint64 kCacheHeaderBytes = 68;
+
+using VideoMagicFiles::stableFileFingerprint;
 
 QString processErrorText(const QByteArray &standardError,
                          const QString &fallback)
@@ -177,7 +192,11 @@ FrameIndexService::FrameIndexService(const QString &ffprobePath,
     , m_process(new QProcess(this))
     , m_timeoutTimer(new QTimer(this))
     , m_ffprobePath(QFileInfo(ffprobePath).absoluteFilePath())
+    , m_cacheDirectory(QStandardPaths::writableLocation(QStandardPaths::CacheLocation))
 {
+    if (!m_cacheDirectory.isEmpty()) {
+        m_cacheDirectory = QDir(m_cacheDirectory).filePath(QStringLiteral("frame-index-v1"));
+    }
     m_timeoutTimer->setSingleShot(true);
     m_process->setProcessChannelMode(QProcess::SeparateChannels);
 
@@ -197,6 +216,7 @@ void FrameIndexService::buildIndex(const QString &videoPath)
 {
     const quint64 requestId = ++m_requestSequence;
     m_latestRequestId = requestId;
+    if (m_cacheDeliveryPending) finishActiveIndex();
 
     QString absolutePath;
     QString errorMessage;
@@ -226,6 +246,13 @@ void FrameIndexService::cancel()
 {
     m_pendingVideoPath.clear();
     m_pendingRequestId = 0;
+    if (m_cacheDeliveryPending) {
+        const QString videoPath = m_activeVideoPath;
+        m_latestRequestId = ++m_requestSequence;
+        finishActiveIndex();
+        emit indexCanceled(videoPath);
+        return;
+    }
 
     if (m_process->state() == QProcess::NotRunning) {
         return;
@@ -236,7 +263,7 @@ void FrameIndexService::cancel()
 
 bool FrameIndexService::isRunning() const
 {
-    return m_process->state() != QProcess::NotRunning;
+    return m_cacheDeliveryPending || m_process->state() != QProcess::NotRunning;
 }
 
 void FrameIndexService::handleStandardOutput()
@@ -277,6 +304,7 @@ void FrameIndexService::handleProcessFinished(int exitCode)
     const QString processErrorMessage = m_processErrorMessage;
     const QString parseErrorMessage = m_parseErrorMessage;
     const QByteArray standardError = m_standardError;
+    const QByteArray fingerprint = m_activeCacheFingerprint;
     const QProcess::ExitStatus exitStatus = m_process->exitStatus();
 
     FrameIndex frameIndex;
@@ -338,6 +366,14 @@ void FrameIndexService::handleProcessFinished(int exitCode)
         return;
     }
 
+    if (!fingerprint.isEmpty()) {
+        if (cacheFingerprint(videoPath) != fingerprint) {
+            emit indexFailed(videoPath, tr("索引期间文件或FFprobe已变化，请重新打开视频。"));
+            startPendingIndex();
+            return;
+        }
+        writeCachedIndex(frameIndex, fingerprint);
+    }
     emit indexSucceeded(frameIndex);
     startPendingIndex();
 }
@@ -394,6 +430,29 @@ void FrameIndexService::startIndex(const QString &videoPath,
     m_hasStreamInfo = false;
     m_stopReason = StopReason::None;
 
+    m_activeCacheFingerprint = cacheFingerprint(videoPath);
+    FrameIndex cached;
+    if (!m_activeCacheFingerprint.isEmpty()
+        && readCachedIndex(videoPath, m_activeCacheFingerprint, &cached)) {
+        m_cacheDeliveryPending = true;
+        emit indexStarted(videoPath);
+        QTimer::singleShot(0, this, [this, requestId, cached]() {
+            if (!m_cacheDeliveryPending || requestId != m_activeRequestId
+                || requestId != m_latestRequestId) return;
+            if (cacheFingerprint(cached.filePath) != m_activeCacheFingerprint) {
+                finishActiveIndex();
+                startIndex(cached.filePath, requestId);
+                return;
+            }
+            finishActiveIndex();
+            qInfo() << "FRAME_INDEX_CACHE_HIT file=" << cached.filePath
+                << "frames=" << cached.frameTimesUs.size();
+            emit indexSucceeded(cached);
+            startPendingIndex();
+        });
+        return;
+    }
+
     const QStringList arguments{
         QStringLiteral("-v"),
         QStringLiteral("error"),
@@ -444,6 +503,8 @@ void FrameIndexService::finishActiveIndex()
     m_outputBuffer.clear();
     m_standardError.clear();
     m_frameCandidates.clear();
+    m_activeCacheFingerprint.clear();
+    m_cacheDeliveryPending = false;
     m_timeBaseNumerator = 0;
     m_timeBaseDenominator = 0;
     m_mediaDurationUs = 0;
@@ -742,6 +803,100 @@ bool FrameIndexService::finalizeIndex(FrameIndex *frameIndex,
 
     *frameIndex = std::move(result);
     return true;
+}
+
+QByteArray FrameIndexService::cacheFingerprint(const QString &videoPath) const
+{
+    if (m_cacheDirectory.isEmpty()) return {};
+    const QByteArray media = stableFileFingerprint(videoPath);
+    const QByteArray probe = stableFileFingerprint(m_ffprobePath);
+    if (media.isEmpty() || probe.isEmpty()) return {};
+    return QCryptographicHash::hash(QByteArrayLiteral("videomagic-time-index-default-editlist-v1")
+        + media + probe, QCryptographicHash::Sha256);
+}
+
+QString FrameIndexService::cacheFilePath(const QString &videoPath) const
+{
+    const QByteArray key = QFileInfo(videoPath).absoluteFilePath().toCaseFolded().toUtf8();
+    return QDir(m_cacheDirectory).filePath(QString::fromLatin1(
+        QCryptographicHash::hash(key, QCryptographicHash::Sha256).toHex())
+        + QStringLiteral(".vmfi"));
+}
+
+bool FrameIndexService::readCachedIndex(const QString &videoPath,
+    const QByteArray &fingerprint, FrameIndex *frameIndex) const
+{
+    QFile file(cacheFilePath(videoPath));
+    if (!file.open(QIODevice::ReadOnly) || file.size() < kCacheHeaderBytes + 32
+        || file.size() > kCacheHeaderBytes + 32 + qint64(kCacheMaximumFrames) * 8) return false;
+    QByteArray payload = file.readAll();
+    const QByteArray checksum = payload.last(32);
+    payload.chop(32);
+    if (QCryptographicHash::hash(payload, QCryptographicHash::Sha256) != checksum) return false;
+    QBuffer buffer(&payload);
+    if (!buffer.open(QIODevice::ReadOnly)) return false;
+    QDataStream input(&buffer);
+    input.setVersion(QDataStream::Qt_6_0);
+    quint32 magic = 0;
+    quint32 version = 0;
+    quint32 count = 0;
+    QByteArray storedFingerprint(32, '\0');
+    FrameIndex result;
+    input >> magic >> version;
+    if (input.readRawData(storedFingerprint.data(), 32) != 32) return false;
+    input >> result.sourceFirstFrameTimeUs >> result.playbackOffsetUs >> result.mediaDurationUs >> count;
+    if (magic != kCacheMagic || version != kCacheVersion || storedFingerprint != fingerprint
+        || count == 0 || count > kCacheMaximumFrames || result.playbackOffsetUs != 0
+        || result.mediaDurationUs < 0 || payload.size() != kCacheHeaderBytes + qint64(count) * 8)
+        return false;
+    result.frameTimesUs.reserve(count);
+    for (quint32 index = 0; index < count; ++index) {
+        qint64 timestamp = 0;
+        input >> timestamp;
+        if ((index == 0 && timestamp != 0)
+            || (index > 0 && timestamp <= result.frameTimesUs.constLast())
+            || (result.sourceFirstFrameTimeUs > 0
+                && timestamp > std::numeric_limits<qint64>::max() - result.sourceFirstFrameTimeUs))
+            return false;
+        result.frameTimesUs.append(timestamp);
+    }
+    if (input.status() != QDataStream::Ok || !input.atEnd()) return false;
+    result.filePath = videoPath;
+    result.isComplete = true;
+    *frameIndex = std::move(result);
+    return true;
+}
+
+void FrameIndexService::writeCachedIndex(const FrameIndex &frameIndex,
+    const QByteArray &fingerprint) const
+{
+    if (fingerprint.size() != 32 || !frameIndex.isComplete || frameIndex.frameTimesUs.isEmpty()
+        || frameIndex.frameTimesUs.size() > kCacheMaximumFrames
+        || !QDir().mkpath(m_cacheDirectory)) return;
+    QByteArray payload;
+    QDataStream output(&payload, QIODevice::WriteOnly);
+    output.setVersion(QDataStream::Qt_6_0);
+    output << kCacheMagic << kCacheVersion;
+    output.writeRawData(fingerprint.constData(), 32);
+    output << frameIndex.sourceFirstFrameTimeUs << frameIndex.playbackOffsetUs
+        << frameIndex.mediaDurationUs << quint32(frameIndex.frameTimesUs.size());
+    for (qint64 timestamp : frameIndex.frameTimesUs) output << timestamp;
+    if (output.status() != QDataStream::Ok) return;
+    const QByteArray checksum = QCryptographicHash::hash(payload, QCryptographicHash::Sha256);
+    QSaveFile file(cacheFilePath(frameIndex.filePath));
+    if (!file.open(QIODevice::WriteOnly) || file.write(payload) != payload.size()
+        || file.write(checksum) != checksum.size() || !file.commit()) return;
+    qInfo() << "FRAME_INDEX_CACHE_STORED file=" << frameIndex.filePath
+        << "frames=" << frameIndex.frameTimesUs.size();
+    const QFileInfoList entries = QDir(m_cacheDirectory).entryInfoList(
+        {QStringLiteral("*.vmfi")}, QDir::Files | QDir::NoSymLinks, QDir::Time);
+    qint64 retainedBytes = 0;
+    for (qsizetype index = 0; index < entries.size(); ++index) {
+        retainedBytes += entries.at(index).size();
+        if (index >= 64 || retainedBytes > 64 * 1024 * 1024) {
+            QFile::remove(entries.at(index).absoluteFilePath());
+        }
+    }
 }
 
 bool FrameIndexService::validateRequest(const QString &videoPath,

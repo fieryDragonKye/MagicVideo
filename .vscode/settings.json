@@ -4,5 +4,14 @@
     "cmake.cmakePath": "E:/Qt/Tools/CMake_64/bin/cmake.exe",
     "cmake.generator": "Ninja",
     "cmake.configureOnOpen": false,
-    "cmake.copyCompileCommands": "${workspaceFolder}/compile_commands.json"
+    "cmake.copyCompileCommands": "${workspaceFolder}/compile_commands.json",
+    "C_Cpp.files.exclude": {
+        "**/.vscode": true,
+        "**/.vs": true,
+        "**/builds/experiments/libmpv-frame-metadata/tools": true,
+        "**/builds/experiments/libmpv-frame-metadata/build-*": true,
+        "**/builds/experiments/deps": true,
+        "**/builds/experiments/qt-6.11.1-*": true,
+        "**/builds/experiments/qt-multimedia-ab-staging": true
+    }
 }

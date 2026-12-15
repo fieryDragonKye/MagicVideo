@@ -6,6 +6,14 @@
 #include "frame/FrameIndexService.h"
 #include "media/MediaProbeService.h"
 #include "player/VideoPlayerController.h"
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+#include "ui/PixelPointDialog.h"
+#endif
+#if defined(VIDEOMAGIC_PLAYBACK_DIAGNOSTICS) && defined(VIDEOMAGIC_LIBMPV_INDEXED)
+#include "player/MpvPlaybackBackend.h"
+#include <QGraphicsView>
+#include <QToolButton>
+#endif
 
 #include <QAbstractItemView>
 #include <QAbstractSpinBox>
@@ -13,9 +21,14 @@
 #include <QColor>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QCursor>
 #include <QDateTime>
 #include <QDir>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -26,11 +39,17 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QIntValidator>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QMimeData>
+#include <QMouseEvent>
 #include <QPalette>
+#include <QPainter>
 #include <QProgressBar>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -38,20 +57,26 @@
 #include <QRegularExpressionValidator>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSaveFile>
+#include <QScreen>
 #include <QSignalBlocker>
 #include <QSize>
 #include <QSizePolicy>
 #include <QSlider>
 #include <QSplitter>
 #include <QStringList>
+#include <QStyle>
 #include <QTextEdit>
 #include <QTextStream>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
+#ifndef VIDEOMAGIC_USE_LIBMPV
 #include <QVideoFrame>
 #include <QVideoFrameFormat>
 #include <QVideoWidget>
 #include <QVideoSink>
+#endif
 #include <QWidget>
 #include <QDebug>
 #include <QtGlobal>
@@ -60,7 +85,17 @@
 #include <cstdio>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <utility>
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+#include <QBuffer>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
+#endif
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
+#include "ui/NativeTitleBar.h"
 
 namespace
 {
@@ -68,7 +103,24 @@ constexpr int kProgressMaximum = 10000;
 constexpr int kDefaultVolume = 100;
 constexpr int kFrameSeekTimeoutMs = 1000;
 constexpr int kFrameStepHoldThresholdMs = 300;
+constexpr int kIndexedFrameStepRepeatIntervalMs = 125;
+constexpr int kPlayerControlsIdleMs = 2000;
+constexpr int kPlayerCursorSampleMs = 100;
+constexpr int kPlayerWaitNoticeDelayMs = 300;
 constexpr qint64 kLargeSequenceExportThreshold = 500;
+
+const QStringList kVideoExtensions = QStringLiteral(
+    "mp4 mov mkv avi wmv m4v webm ts mts m2ts mpg mpeg flv 3gp mxf vob").split(' ');
+
+QIcon displayModeIcon(const QWidget *widget, QStyle::StandardPixmap icon)
+{
+    QPixmap pixels = widget->style()->standardIcon(icon).pixmap(18, 18);
+    QPainter painter(&pixels);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    painter.fillRect(pixels.rect(), QColor(QStringLiteral("#e8c879")));
+    painter.end();
+    return QIcon(pixels);
+}
 
 QString runtimeFfprobePath()
 {
@@ -89,38 +141,38 @@ bool isDirectoryEmpty(const QString &directoryPath)
         .isEmpty();
 }
 
-QString playbackStateText(QMediaPlayer::PlaybackState state)
+QString playbackStateText(PlaybackTypes::PlaybackState state)
 {
     switch (state) {
-    case QMediaPlayer::StoppedState:
+    case PlaybackTypes::StoppedState:
         return QStringLiteral("Stopped");
-    case QMediaPlayer::PlayingState:
+    case PlaybackTypes::PlayingState:
         return QStringLiteral("Playing");
-    case QMediaPlayer::PausedState:
+    case PlaybackTypes::PausedState:
         return QStringLiteral("Paused");
     }
 
     return QStringLiteral("Unknown");
 }
 
-QString mediaStatusText(QMediaPlayer::MediaStatus status)
+QString mediaStatusText(PlaybackTypes::MediaStatus status)
 {
     switch (status) {
-    case QMediaPlayer::NoMedia:
+    case PlaybackTypes::NoMedia:
         return QStringLiteral("NoMedia");
-    case QMediaPlayer::LoadingMedia:
+    case PlaybackTypes::LoadingMedia:
         return QStringLiteral("LoadingMedia");
-    case QMediaPlayer::LoadedMedia:
+    case PlaybackTypes::LoadedMedia:
         return QStringLiteral("LoadedMedia");
-    case QMediaPlayer::StalledMedia:
+    case PlaybackTypes::StalledMedia:
         return QStringLiteral("StalledMedia");
-    case QMediaPlayer::BufferingMedia:
+    case PlaybackTypes::BufferingMedia:
         return QStringLiteral("BufferingMedia");
-    case QMediaPlayer::BufferedMedia:
+    case PlaybackTypes::BufferedMedia:
         return QStringLiteral("BufferedMedia");
-    case QMediaPlayer::EndOfMedia:
+    case PlaybackTypes::EndOfMedia:
         return QStringLiteral("EndOfMedia");
-    case QMediaPlayer::InvalidMedia:
+    case PlaybackTypes::InvalidMedia:
         return QStringLiteral("InvalidMedia");
     }
 
@@ -153,16 +205,23 @@ MainWindow::MainWindow(QWidget *parent)
             this,
             &MainWindow::handleFrameSeekTimeout);
     m_frameStepHoldTimer->setSingleShot(true);
+    m_frameStepHoldTimer->setTimerType(Qt::PreciseTimer);
     connect(m_frameStepHoldTimer,
             &QTimer::timeout,
             this,
             &MainWindow::handleFrameStepHoldTimeout);
     setupUi();
+    setAcceptDrops(true);
+    m_videoWidget->setAcceptDrops(true);
     installFrameStepEventFilters();
     m_isStyleLoaded = loadStyleSheet();
     setupIcons();
     connectUi();
     connectPlayerController();
+    setupIndexedPngExport();
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    setupPixelPointTool();
+#endif
     connectMediaProbeService();
     connectFrameIndexService();
     connectFrameExportService();
@@ -170,7 +229,6 @@ MainWindow::MainWindow(QWidget *parent)
     connectFrameSequenceVideoService();
     connectVideoTranscodeService();
 
-    m_playerController->setVideoOutput(m_videoWidget);
     QTimer::singleShot(0, this, [this]() { connectVideoFrameSink(); });
     m_playerController->setVolume(m_volumeSlider->value());
     resetMediaInfo();
@@ -181,6 +239,7 @@ MainWindow::MainWindow(QWidget *parent)
     resetVideoTranscodeTask(true);
     updatePlaybackControls();
     setupPlaybackDiagnostics();
+    setupIndexedLocationVerification();
     setupStartupVerification();
     setupMediaUiVerification();
     setupFrameSequenceVideoUiVerification();
@@ -191,12 +250,14 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    cancelIndexedPng();
     resetFrameSeekRequest();
     m_videoTranscodeService->cancel();
     m_frameSequenceVideoService->cancel();
     m_frameSequenceExportService->cancel();
     m_frameExportService->cancel();
     m_frameIndexService->cancel();
+    m_playerController->shutdown();
 }
 
 bool MainWindow::event(QEvent *event)
@@ -204,30 +265,131 @@ bool MainWindow::event(QEvent *event)
     if (event->type() == QEvent::WindowDeactivate
         || event->type() == QEvent::Hide
         || event->type() == QEvent::Close) {
-        resetFrameSeekRequest();
+        m_pendingPausedStep = FrameStepDirection::None;
+        m_pendingPreviewPng = false;
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+        if (m_isDKeyPressed || m_isFKeyPressed || m_isFrameStepContinuous
+            || !m_playerController->confirmedSourceFrame().isEmpty()) {
+            qInfo() << "HOLD_TRACE_WINDOW event=" << event->type()
+                << "active=" << (QApplication::activeWindow() == this)
+                << "pending=" << m_isFrameSeekPending
+                << "identity=" << m_playerController->confirmedSourceFrame();
+        }
+#endif
+        bool keepSaveIdentity = false;
+        bool keepPixelPointIdentity = false;
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+        keepSaveIdentity = event->type() == QEvent::WindowDeactivate
+            && m_pngDialog && !m_isFrameSeekPending
+            && m_playerController->sourceFrameMatches(m_pngExpected);
+        keepPixelPointIdentity = event->type() == QEvent::WindowDeactivate
+            && m_pixelPointDialog && !m_isFrameSeekPending
+            && m_playerController->sourceFrameMatches(m_playerController->confirmedSourceFrame());
+#endif
+        const bool keepIndexedRequest = event->type() == QEvent::WindowDeactivate
+            && m_playerController->supportsIndexedFrameLocation()
+            && m_isFrameSeekPending;
+        const bool keepDisplayIdentity = m_changingDisplayMode && event->type() != QEvent::Close;
+        const bool keepOpenIdentity = m_isChoosingVideo && event->type() == QEvent::WindowDeactivate;
+        if (keepSaveIdentity || keepPixelPointIdentity || keepIndexedRequest
+            || keepDisplayIdentity || keepOpenIdentity) {
+            clearFrameStepKeyState();
+        } else {
+            resetFrameSeekRequest();
+        }
     }
     if ((event->type() == QEvent::KeyPress
          || event->type() == QEvent::KeyRelease)
         && eventFilter(this, event)) {
         return true;
     }
+#if defined(Q_OS_WIN) && defined(VIDEOMAGIC_DARK_TITLE_BAR)
+    if (NativeTitleBar::needsUpdate(event->type())) {
+        const bool handled = QMainWindow::event(event);
+        NativeTitleBar::applyColors(internalWinId());
+        return handled;
+    }
+#endif
     return QMainWindow::event(event);
 }
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
+    // Native video surfaces and editable children can receive drops before the main window.
+    if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove
+        || event->type() == QEvent::Drop) {
+        auto *drop = static_cast<QDropEvent *>(event);
+        if (drop->mimeData()->hasUrls()) {
+            handleVideoDrop(drop, event->type() == QEvent::Drop);
+            return true;
+        }
+    }
+    if (m_isFocusPlayback && (event->type() == QEvent::MouseMove
+        || event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease
+        || event->type() == QEvent::Wheel)) {
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+        if (m_isolatingVisualInput) return QMainWindow::eventFilter(watched, event);
+#endif
+        auto *receiver = qobject_cast<QWidget *>(watched);
+        if (receiver && m_playerStage && (receiver == m_playerStage || m_playerStage->isAncestorOf(receiver))) {
+            if (event->type() == QEvent::MouseMove) {
+                trackPlayerCursor(static_cast<QMouseEvent *>(event)->globalPosition().toPoint());
+            } else if (m_playerControlsVisible) {
+                m_playerControlsIdleClock.start();
+            }
+        }
+    }
     if (event->type() != QEvent::KeyPress
         && event->type() != QEvent::KeyRelease) {
         return QMainWindow::eventFilter(watched, event);
     }
 
     auto *keyEvent = static_cast<QKeyEvent *>(event);
+    if (QApplication::activeWindow() == this && !QApplication::activeModalWidget()
+        && !QApplication::activePopupWidget()) {
+        auto *receiver = qobject_cast<QWidget *>(watched);
+        const bool ownWidget = receiver && (receiver == this || isAncestorOf(receiver));
+        if (ownWidget && keyEvent->key() == Qt::Key_O && keyEvent->modifiers() == Qt::ControlModifier) {
+            if (event->type() == QEvent::KeyPress && !keyEvent->isAutoRepeat()) openVideo();
+            return true;
+        }
+        if (ownWidget && m_isFocusPlayback && keyEvent->key() == Qt::Key_Tab
+            && keyEvent->modifiers() == Qt::NoModifier) {
+            bool editing = false;
+            for (QWidget *focus = QApplication::focusWidget(); focus && focus != this; focus = focus->parentWidget()) {
+                if (qobject_cast<QLineEdit *>(focus) || qobject_cast<QTextEdit *>(focus)
+                    || qobject_cast<QPlainTextEdit *>(focus) || qobject_cast<QAbstractSpinBox *>(focus)
+                    || qobject_cast<QComboBox *>(focus)) editing = true;
+            }
+            if (!editing) {
+                if (event->type() == QEvent::KeyPress && !keyEvent->isAutoRepeat()) {
+                    setPlayerControlsVisible(!m_playerControlsVisible);
+                }
+                return true;
+            }
+        }
+    }
+    if ((keyEvent->key() == Qt::Key_F11 || keyEvent->key() == Qt::Key_Escape)
+        && keyEvent->modifiers() == Qt::NoModifier
+        && QApplication::activeWindow() == this && !QApplication::activeModalWidget()
+        && !QApplication::activePopupWidget()) {
+        auto *receiver = qobject_cast<QWidget *>(watched);
+        const bool ownWidget = receiver && (receiver == this || isAncestorOf(receiver));
+        if (ownWidget && (keyEvent->key() == Qt::Key_F11 || isFullScreen() || m_isFocusPlayback)) {
+            if (event->type() == QEvent::KeyPress && !keyEvent->isAutoRepeat()) {
+                if (keyEvent->key() == Qt::Key_F11 || isFullScreen()) togglePlaybackFullScreen();
+                else setFocusPlayback(false);
+            }
+            return true;
+        }
+    }
+    const bool isPlaybackToggle = keyEvent->key() == Qt::Key_Space;
     FrameStepDirection direction = FrameStepDirection::None;
     if (keyEvent->key() == Qt::Key_D) {
         direction = FrameStepDirection::Backward;
     } else if (keyEvent->key() == Qt::Key_F) {
         direction = FrameStepDirection::Forward;
-    } else {
+    } else if (!isPlaybackToggle) {
         return QMainWindow::eventFilter(watched, event);
     }
 
@@ -238,13 +400,31 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     }
 
     const bool isKeyRelease = event->type() == QEvent::KeyRelease;
-    if (isKeyRelease && !keyEvent->isAutoRepeat()) {
+    if (!isPlaybackToggle && isKeyRelease && !keyEvent->isAutoRepeat()) {
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+        if (m_isDKeyPressed || m_isFKeyPressed || m_isFrameStepContinuous) {
+            qInfo() << "HOLD_TRACE_RELEASE key=" << keyEvent->key()
+                << "receiver=" << watchedWidget->objectName()
+                << "active=" << (QApplication::activeWindow() == this)
+                << "pending=" << m_isFrameSeekPending;
+        }
+#endif
         handleFrameStepKeyReleased(direction);
+    }
+
+    if (!isPlaybackToggle && !isKeyRelease && !keyEvent->isAutoRepeat()
+        && m_playerController->supportsIndexedFrameLocation()) {
+        const QWidget *focusWidget = QApplication::focusWidget();
+        qInfo().noquote() << "FRAME_STEP_KEY_INPUT key=" << keyEvent->key()
+            << "focus=" << (focusWidget ? focusWidget->objectName() : QString())
+            << "active=" << (QApplication::activeWindow() == this)
+            << "modifiers=" << keyEvent->modifiers().toInt()
+            << "allowed=" << canUseFrameStepKeys();
     }
 
     if (QApplication::activeWindow() != this
         || QApplication::activeModalWidget()) {
-        resetFrameSeekRequest();
+        if (!isPlaybackToggle) resetFrameSeekRequest();
         return QMainWindow::eventFilter(watched, event);
     }
 
@@ -252,6 +432,12 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     for (QWidget *focusWidget = QApplication::focusWidget();
          focusWidget && focusWidget != this;
          focusWidget = focusWidget->parentWidget()) {
+        if (focusWidget == m_frameNumberEdit
+            && (isPlaybackToggle || m_playerController->supportsIndexedFrameLocation())) {
+            continue;
+        }
+        const auto *lineEdit = qobject_cast<QLineEdit *>(focusWidget);
+        if (isPlaybackToggle && lineEdit && lineEdit->isReadOnly()) continue;
         if (qobject_cast<QLineEdit *>(focusWidget)
             || qobject_cast<QTextEdit *>(focusWidget)
             || qobject_cast<QPlainTextEdit *>(focusWidget)
@@ -272,6 +458,16 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     if (keyEvent->isAutoRepeat()) {
         return true;
     }
+    if (isPlaybackToggle) {
+        if (!isKeyRelease) {
+            if (m_playbackState == PlaybackTypes::PlayingState) {
+                if (m_pauseButton->isEnabled()) pauseVideo();
+            } else if (m_playButton->isEnabled()) {
+                playVideo();
+            }
+        }
+        return true;
+    }
     if (!isKeyRelease) {
         handleFrameStepKeyPressed(direction);
     }
@@ -283,12 +479,54 @@ void MainWindow::installFrameStepEventFilters()
     const QList<QWidget *> childWidgets = findChildren<QWidget *>();
     for (QWidget *childWidget : childWidgets) {
         childWidget->installEventFilter(this);
+        if (m_playerStage && (childWidget == m_playerStage || m_playerStage->isAncestorOf(childWidget))) {
+            childWidget->setMouseTracking(true);
+        }
     }
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent *event)
+{
+    handleVideoDrop(event, false);
+}
+
+void MainWindow::dropEvent(QDropEvent *event)
+{
+    handleVideoDrop(event, true);
+}
+
+void MainWindow::handleVideoDrop(QDropEvent *event, bool openFile)
+{
+    event->ignore();
+    if (!event->possibleActions().testFlag(Qt::CopyAction)
+        || m_isChoosingVideo || QApplication::activeModalWidget()
+        || m_isCreatingSequenceVideo || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding || m_videoTranscodeService->isRunning()
+        || m_isExporting || m_frameExportService->isRunning()
+        || m_isSequenceExporting || m_frameSequenceExportService->isRunning()
+        || m_playerController->isSourceFrameImagePending()) {
+        return;
+    }
+    const auto urls = event->mimeData()->urls();
+    if (urls.size() != 1 || !urls.first().isLocalFile()) return;
+    const QFileInfo file(urls.first().toLocalFile());
+    if (!file.isAbsolute() || !kVideoExtensions.contains(file.suffix(), Qt::CaseInsensitive)) return;
+    // Only touch the filesystem on release, never on every mouse move.
+    if (openFile) {
+        if (!file.isFile() || !file.isReadable() || file.size() <= 0) {
+            setStatusText(tr("无法打开拖入的文件，请选择可读的非空视频。"));
+            return;
+        }
+        if (!loadVideoFile(file.absoluteFilePath())) return;
+        wakePlayerControls();
+    }
+    // Never advertise a move to Explorer, even when Shift is held.
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
 }
 
 void MainWindow::openVideo()
 {
-    resetFrameSeekRequest();
     if (m_isCreatingSequenceVideo
         || m_frameSequenceVideoService->isRunning()
         || m_isTranscoding
@@ -296,11 +534,24 @@ void MainWindow::openVideo()
         return;
     }
 
-    const QString videoPath = QFileDialog::getOpenFileName(
-        this,
-        tr("选择视频"),
-        QString(),
-        tr("视频文件 (*.mp4 *.mkv *.avi *.mov *.wmv *.m4v *.webm);;所有文件 (*.*)"));
+    clearFrameStepKeyState();
+    m_pendingPausedStep = FrameStepDirection::None;
+    m_pendingPreviewPng = false;
+    m_isChoosingVideo = true;
+    wakePlayerControls();
+    QFileDialog dialog(this, tr("选择视频"));
+    dialog.setObjectName(QStringLiteral("openVideoDialog"));
+    dialog.setFileMode(QFileDialog::ExistingFile);
+    dialog.setNameFilter(tr("视频文件 (*.%1);;所有文件 (*.*)").arg(kVideoExtensions.join(QStringLiteral(" *."))));
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    if (QCoreApplication::arguments().contains(QStringLiteral("--verify-indexed-step"))) {
+        dialog.setOption(QFileDialog::DontUseNativeDialog);
+    }
+#endif
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    const QString videoPath = accepted && !dialog.selectedFiles().isEmpty() ? dialog.selectedFiles().first() : QString();
+    m_isChoosingVideo = false;
+    wakePlayerControls();
 
     if (videoPath.isEmpty()) {
         return;
@@ -326,6 +577,7 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
     }
 
     const QString absolutePath = videoFile.absoluteFilePath();
+    m_isTimePreview = false;
     ++m_mediaGeneration;
     if (m_mediaGeneration == 0) {
         ++m_mediaGeneration;
@@ -335,6 +587,7 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
     m_frameExportService->cancel();
     resetFrameExport();
     m_frameIndexService->cancel();
+    qInfo().noquote() << "MEDIA_LOAD source=" << absolutePath;
     m_currentVideoPath = absolutePath;
     m_lastLoggedBufferProgress = -1.0F;
     m_probeDiagnosticStartMs = -1;
@@ -342,8 +595,8 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
     m_lastDiagnosticPositionNs = -1;
     m_lastDiagnosticVideoFrameNs = -1;
     m_hasMedia = false;
-    m_playbackState = QMediaPlayer::StoppedState;
-    m_mediaStatus = QMediaPlayer::LoadingMedia;
+    m_playbackState = PlaybackTypes::StoppedState;
+    m_mediaStatus = PlaybackTypes::LoadingMedia;
     resetPlaybackInfo();
     resetMediaInfo();
     resetFrameIndex();
@@ -363,6 +616,7 @@ bool MainWindow::loadVideoFile(const QString &videoPath)
 
 void MainWindow::playVideo()
 {
+    m_isTimePreview = false;
     resetFrameSeekRequest();
     if (!m_hasMedia
         || m_isFrameSeekPending
@@ -385,7 +639,7 @@ void MainWindow::playVideo()
 void MainWindow::pauseVideo()
 {
     if (!m_hasMedia
-        || m_playbackState != QMediaPlayer::PlayingState
+        || m_playbackState != PlaybackTypes::PlayingState
         || m_isTranscoding
         || m_videoTranscodeService->isRunning()) {
         return;
@@ -410,6 +664,7 @@ void MainWindow::stopVideo()
         QStringLiteral("STOP_REQUEST position_ms=%1 %2")
             .arg(m_position)
             .arg(playbackDiagnosticTaskState()));
+    m_isTimePreview = false;
     resetFrameSeekRequest();
     updatePlaybackControls();
     m_playerController->stop();
@@ -429,18 +684,23 @@ void MainWindow::seekToEnteredFrame()
 
 void MainWindow::seekToPreviousFrame()
 {
-    stepFrameByDirection(FrameStepDirection::Backward);
+    requestFrameStep(FrameStepDirection::Backward);
 }
 
 void MainWindow::seekToNextFrame()
 {
-    stepFrameByDirection(FrameStepDirection::Forward);
+    requestFrameStep(FrameStepDirection::Forward);
 }
 
 void MainWindow::exportCurrentFrame()
 {
+    if (m_playerController->supportsIndexedFrameLocation()) {
+        exportIndexedPng();
+        return;
+    }
     const qint64 uiFrameNumber = m_currentUiFrameNumber;
-    if (!m_hasMedia
+    if (!m_playerController->supportsPreciseFrameAccess()
+        || !m_hasMedia
         || !hasUsableFrameIndex()
         || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)
         || m_isFrameSeekPending
@@ -481,7 +741,7 @@ void MainWindow::exportCurrentFrame()
         return;
     }
 
-    if (m_playbackState == QMediaPlayer::PlayingState) {
+    if (m_playbackState == PlaybackTypes::PlayingState) {
         m_playerController->pause();
     }
 
@@ -500,6 +760,10 @@ void MainWindow::exportCurrentFrame()
 
 void MainWindow::cancelFrameExport()
 {
+    if (m_playerController->supportsIndexedFrameLocation()) {
+        cancelIndexedPng();
+        return;
+    }
     if (!m_isExporting
         || m_isCancelingExport
         || !m_frameExportService->isRunning()) {
@@ -686,7 +950,7 @@ void MainWindow::createFrameSequenceVideo()
 
     resetFrameSeekRequest();
     m_isSeeking = false;
-    if (m_playbackState == QMediaPlayer::PlayingState) {
+    if (m_playbackState == PlaybackTypes::PlayingState) {
         m_playerController->pause();
     }
 
@@ -837,7 +1101,7 @@ void MainWindow::startVideoTranscode()
 
     resetFrameSeekRequest();
     m_isSeeking = false;
-    if (m_playbackState == QMediaPlayer::PlayingState) {
+    if (m_playbackState == PlaybackTypes::PlayingState) {
         m_playerController->pause();
     }
 
@@ -915,6 +1179,7 @@ void MainWindow::handleMuteToggled(bool muted)
     m_playerController->setMuted(
         m_isFrameSeekAudioSuppressed ? true : muted);
     m_muteButton->setText(muted ? tr("取消静音") : tr("静音"));
+    m_muteButton->setToolTip(m_muteButton->text());
     m_muteButton->setIcon(loadIcon(
         muted ? QStringLiteral(":/icons/mute.svg")
               : QStringLiteral(":/icons/volume.svg")));
@@ -972,13 +1237,25 @@ void MainWindow::handleProgressReleased()
 
     m_position = positionFromSlider(m_progressSlider->value());
     updateTimeLabel(m_position);
-    updateCurrentFrame(m_position);
+    m_isTimePreview = m_playerController->supportsIndexedFrameLocation();
+    m_pendingPausedStep = FrameStepDirection::None;
+    m_pendingPreviewPng = false;
+    if (m_isTimePreview) clearFrameStepKeyState();
+    if (m_isTimePreview) {
+        m_frameNumberEdit->clear();
+        updateCurrentFrameFromInternalIndex(-1);
+    } else {
+        updateCurrentFrame(m_position);
+    }
     logPlaybackDiagnostic(
         QStringLiteral("SLIDER_SEEK target_ms=%1 playback_state=%2 %3")
             .arg(m_position)
             .arg(playbackStateText(m_playbackState))
             .arg(playbackDiagnosticTaskState()));
     m_playerController->setPosition(m_position);
+    if (m_isTimePreview && m_playbackState != PlaybackTypes::PlayingState) {
+        setStatusText(tr("时间预览，帧号未确认"));
+    }
 }
 
 void MainWindow::handlePositionChanged(qint64 position)
@@ -991,6 +1268,10 @@ void MainWindow::handlePositionChanged(qint64 position)
 
     m_progressSlider->setValue(sliderFromPosition(m_position));
     updateTimeLabel(m_position);
+    if (m_playerController->supportsIndexedFrameLocation()) {
+        updateCurrentFrame(m_position);
+        return;
+    }
     if (!m_isFrameSeekPending) {
         updateCurrentFrame(m_position);
         return;
@@ -1009,6 +1290,7 @@ void MainWindow::handlePositionChanged(qint64 position)
     tryFinishFrameSeekRequest();
 }
 
+#ifndef VIDEOMAGIC_USE_LIBMPV
 void MainWindow::handleVideoFrameChanged(const QVideoFrame &frame)
 {
     recordVideoFrameTiming();
@@ -1065,6 +1347,7 @@ void MainWindow::handleVideoFrameChanged(const QVideoFrame &frame)
             .arg(m_position));
     tryFinishFrameSeekRequest();
 }
+#endif
 
 void MainWindow::handleDurationChanged(qint64 duration)
 {
@@ -1081,12 +1364,12 @@ void MainWindow::handleDurationChanged(qint64 duration)
     completeMediaUiVerification();
 }
 
-void MainWindow::handlePlaybackStateChanged(QMediaPlayer::PlaybackState state)
+void MainWindow::handlePlaybackStateChanged(PlaybackTypes::PlaybackState state)
 {
     const bool isInternalDecodePulseTransition = m_isFrameSeekPending
         && m_isFrameSeekDecodePulse
-        && (state == QMediaPlayer::PlayingState
-            || state == QMediaPlayer::PausedState);
+        && (state == PlaybackTypes::PlayingState
+            || state == PlaybackTypes::PausedState);
     if (isInternalDecodePulseTransition) {
         logPlaybackDiagnostic(
             QStringLiteral(
@@ -1098,12 +1381,13 @@ void MainWindow::handlePlaybackStateChanged(QMediaPlayer::PlaybackState state)
         return;
     }
 
+    const bool stateChanged = m_playbackState != state;
     m_playbackState = state;
-    if (state == QMediaPlayer::PlayingState
-        || state == QMediaPlayer::StoppedState) {
+    if (stateChanged && (state == PlaybackTypes::PlayingState
+        || state == PlaybackTypes::StoppedState)) {
         resetFrameSeekRequest();
     }
-    if (state == QMediaPlayer::PlayingState) {
+    if (state == PlaybackTypes::PlayingState) {
         m_lastDiagnosticPositionNs = -1;
         m_lastDiagnosticVideoFrameNs = -1;
     }
@@ -1112,6 +1396,11 @@ void MainWindow::handlePlaybackStateChanged(QMediaPlayer::PlaybackState state)
             .arg(playbackStateText(state))
             .arg(m_position)
             .arg(playbackDiagnosticTaskState()));
+    if (state == PlaybackTypes::PausedState) {
+        restorePausedSourceFrame();
+        QTimer::singleShot(0, this, &MainWindow::resumePendingFrameStep);
+    }
+    if (stateChanged && m_playerHideTimer && m_isFocusPlayback) wakePlayerControls();
     updatePlaybackControls();
 
     if (m_isSequenceExporting
@@ -1133,25 +1422,27 @@ void MainWindow::handlePlaybackStateChanged(QMediaPlayer::PlaybackState state)
         return;
     }
 
-    if (m_mediaStatus == QMediaPlayer::EndOfMedia) {
+    if (m_mediaStatus == PlaybackTypes::EndOfMedia) {
         setStatusText(tr("播放结束"));
         return;
     }
 
     switch (state) {
-    case QMediaPlayer::PlayingState:
+    case PlaybackTypes::PlayingState:
         setStatusText(tr("正在播放"));
         break;
-    case QMediaPlayer::PausedState:
-        setStatusText(tr("已暂停"));
+    case PlaybackTypes::PausedState:
+        if (!m_isFrameSeekPending) {
+            setStatusText(m_isTimePreview ? tr("时间预览，帧号未确认") : tr("已暂停"));
+        }
         break;
-    case QMediaPlayer::StoppedState:
-        setStatusText(tr("已停止"));
+    case PlaybackTypes::StoppedState:
+        setStatusText(m_isTimePreview ? tr("时间预览，帧号未确认") : tr("已停止"));
         break;
     }
 }
 
-void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
+void MainWindow::handleMediaStatusChanged(PlaybackTypes::MediaStatus status)
 {
     m_mediaStatus = status;
     logPlaybackDiagnostic(
@@ -1162,49 +1453,53 @@ void MainWindow::handleMediaStatusChanged(QMediaPlayer::MediaStatus status)
 
     if (m_isFrameSeekPending
         && m_isFrameSeekDecodePulse
-        && (status == QMediaPlayer::StalledMedia
-            || status == QMediaPlayer::BufferingMedia
-            || status == QMediaPlayer::BufferedMedia)) {
+        && (status == PlaybackTypes::StalledMedia
+            || status == PlaybackTypes::BufferingMedia
+            || status == PlaybackTypes::BufferedMedia)) {
         return;
     }
 
     switch (status) {
-    case QMediaPlayer::NoMedia:
+    case PlaybackTypes::NoMedia:
+        m_isTimePreview = false;
         resetFrameSeekRequest();
         m_hasMedia = false;
         setStatusText(tr("未加载视频"));
         break;
-    case QMediaPlayer::LoadingMedia:
+    case PlaybackTypes::LoadingMedia:
+        m_isTimePreview = false;
         resetFrameSeekRequest();
         m_hasMedia = false;
         setStatusText(tr("正在加载视频…"));
         break;
-    case QMediaPlayer::LoadedMedia:
+    case PlaybackTypes::LoadedMedia:
         m_hasMedia = true;
         setStatusText(tr("视频已加载"));
+        restorePausedSourceFrame();
         break;
-    case QMediaPlayer::StalledMedia:
+    case PlaybackTypes::StalledMedia:
         m_hasMedia = true;
         setStatusText(tr("播放暂时停滞"));
         break;
-    case QMediaPlayer::BufferingMedia:
+    case PlaybackTypes::BufferingMedia:
         m_hasMedia = true;
         setStatusText(tr("正在缓冲…"));
         break;
-    case QMediaPlayer::BufferedMedia:
+    case PlaybackTypes::BufferedMedia:
         m_hasMedia = true;
         setStatusText(tr("缓冲完成"));
         break;
-    case QMediaPlayer::EndOfMedia:
+    case PlaybackTypes::EndOfMedia:
         m_hasMedia = true;
         setStatusText(tr("播放结束"));
         if (!m_isFrameSeekPending) {
             updateCurrentFrame(std::numeric_limits<qint64>::max() / 1000);
         }
         break;
-    case QMediaPlayer::InvalidMedia:
+    case PlaybackTypes::InvalidMedia:
         m_hasMedia = false;
         m_isSeeking = false;
+        m_isTimePreview = false;
         resetFrameSeekRequest();
         setStatusText(tr("无法加载所选视频"));
         break;
@@ -1259,7 +1554,7 @@ void MainWindow::handleBufferProgressChanged(float progress)
 #endif
 }
 
-void MainWindow::handleMediaError(QMediaPlayer::Error error, const QString &errorMessage)
+void MainWindow::handleMediaError(PlaybackTypes::Error error, const QString &errorMessage)
 {
     logPlaybackDiagnostic(
         QStringLiteral("MEDIA_ERROR code=%1 message=%2 %3")
@@ -1268,6 +1563,7 @@ void MainWindow::handleMediaError(QMediaPlayer::Error error, const QString &erro
             .arg(playbackDiagnosticTaskState()));
     m_hasMedia = false;
     m_isSeeking = false;
+    m_isTimePreview = false;
     resetFrameSeekRequest();
     updatePlaybackControls();
 
@@ -1446,6 +1742,10 @@ void MainWindow::handleIndexSucceeded(const FrameIndex &frameIndex)
     setFrameIndexStatus(
         tr("帧索引建立完成 · 已扫描 %1 帧").arg(m_lastIndexProgress));
     updateFrameDisplays();
+    restorePausedSourceFrame();
+    if (m_pendingPausedStep != FrameStepDirection::None) {
+        QTimer::singleShot(0, this, &MainWindow::resumePendingFrameStep);
+    }
     completeMediaUiVerification();
     completeFrameStepKeyVerification();
     startFrameDeliveryVerification();
@@ -2000,12 +2300,15 @@ void MainWindow::handleFrameSeekTimeout()
     }
 
     qint64 sinkStartTimeUs = -1;
-    if (QVideoSink *videoSink = m_videoWidget->videoSink()) {
+#ifndef VIDEOMAGIC_USE_LIBMPV
+    auto *videoWidget = qobject_cast<QVideoWidget *>(m_videoWidget);
+    if (QVideoSink *videoSink = videoWidget ? videoWidget->videoSink() : nullptr) {
         const QVideoFrame currentFrame = videoSink->videoFrame();
         if (currentFrame.isValid()) {
             sinkStartTimeUs = currentFrame.startTime();
         }
     }
+#endif
     logPlaybackDiagnostic(
         QStringLiteral(
             "FRAME_SEEK_TIMEOUT request=%1 active_ui=%2 queued_ui=%3 "
@@ -2043,7 +2346,9 @@ void MainWindow::handleFrameStepHoldTimeout()
 {
     m_frameStepHoldTimer->stop();
     if (!isFrameStepDirectionHeld(m_frameStepDirection)
-        || !canUseFrameStepKeys()) {
+        || (!canUseFrameStepKeys()
+            && !(m_playerController->supportsIndexedFrameLocation()
+                && m_isFrameSeekPending))) {
         clearFrameStepKeyState();
         return;
     }
@@ -2249,14 +2554,7 @@ QString MainWindow::conciseUiError(const QString &message,
 void MainWindow::logTaskError(const QString &taskName,
                               const QString &message)
 {
-#ifndef NDEBUG
-    QTextStream errorOutput(stderr);
-    errorOutput << "[VideoMagic][" << taskName << "] " << message << '\n';
-    errorOutput.flush();
-#else
-    Q_UNUSED(taskName);
-    Q_UNUSED(message);
-#endif
+    qCritical().noquote() << "TASK_ERROR task=" << taskName << "message=" << message;
 }
 
 void MainWindow::setupUi()
@@ -2271,19 +2569,194 @@ void MainWindow::setupUi()
     rootLayout->setContentsMargins(12, 12, 12, 12);
     rootLayout->setSpacing(12);
 
-    auto *contentSplitter = new QSplitter(Qt::Horizontal, centralWidget);
-    contentSplitter->setObjectName(QStringLiteral("contentSplitter"));
-    contentSplitter->setChildrenCollapsible(false);
-    contentSplitter->addWidget(createVideoPanel(contentSplitter));
-    contentSplitter->addWidget(createSidePanel(contentSplitter));
-    contentSplitter->setStretchFactor(0, 3);
-    contentSplitter->setStretchFactor(1, 1);
-    contentSplitter->setSizes({880, 360});
+    m_contentSplitter = new QSplitter(Qt::Horizontal, centralWidget);
+    m_contentSplitter->setObjectName(QStringLiteral("contentSplitter"));
+    m_contentSplitter->setChildrenCollapsible(false);
+    m_contentSplitter->addWidget(createVideoPanel(m_contentSplitter));
+    m_toolsPanel = createSidePanel(m_contentSplitter);
+    m_contentSplitter->addWidget(m_toolsPanel);
+    m_contentSplitter->setStretchFactor(0, 3);
+    m_contentSplitter->setStretchFactor(1, 1);
+    m_contentSplitter->setSizes({880, 360});
 
-    rootLayout->addWidget(createHeader(centralWidget));
-    rootLayout->addWidget(contentSplitter, 1);
+    m_headerFrame = createHeader(centralWidget);
+    rootLayout->addWidget(m_headerFrame);
+    rootLayout->addWidget(m_contentSplitter, 1);
 
     setCentralWidget(centralWidget);
+    QTimer::singleShot(0, this, [this] {
+        if (!isVisible() || isMaximized() || isFullScreen() || !screen()) return;
+        const QRect available = screen()->availableGeometry();
+        const QSize decoration = frameGeometry().size() - size();
+        resize(size().boundedTo(available.size() - decoration).expandedTo(minimumSize()));
+        if (!available.contains(frameGeometry())) {
+            move(available.center() - QPoint(frameGeometry().width() / 2, frameGeometry().height() / 2));
+        }
+    });
+}
+
+void MainWindow::setFocusPlayback(bool enabled)
+{
+    if (!enabled && isFullScreen()) {
+        m_focusBeforeFullScreen = false;
+        togglePlaybackFullScreen();
+        return;
+    }
+    if (m_isFocusPlayback == enabled) return;
+    clearFrameStepKeyState();
+    if (enabled) m_toolSplitterSizes = m_contentSplitter->sizes();
+    m_isFocusPlayback = enabled;
+    m_headerFrame->setVisible(!enabled);
+    m_toolsPanel->setVisible(!enabled);
+    m_pathArea->setVisible(!enabled);
+    m_frameIndexStatusLabel->setVisible(!enabled);
+    m_playerPngButton->setVisible(enabled);
+    m_playerTitle->setVisible(!enabled);
+    centralWidget()->layout()->setContentsMargins(enabled ? 0 : 12, enabled ? 0 : 12,
+        enabled ? 0 : 12, enabled ? 0 : 12);
+    m_videoPanel->layout()->setContentsMargins(enabled ? 0 : 14, enabled ? 0 : 14,
+        enabled ? 0 : 14, enabled ? 0 : 14);
+    m_videoPanel->setStyleSheet(enabled ? QStringLiteral("QFrame#playerPanel {border:0;border-radius:0;background:#000000;}") : QString());
+    m_videoFrame->layout()->setContentsMargins(enabled ? 0 : 1, enabled ? 0 : 1,
+        enabled ? 0 : 1, enabled ? 0 : 1);
+    m_videoFrame->setStyleSheet(enabled ? QStringLiteral("QFrame#videoFrame {border:0;border-radius:0;background:#000000;}") : QString());
+    m_playerGrid->removeWidget(m_videoFrame);
+    m_playerGrid->addWidget(m_videoFrame, enabled ? 0 : 1, 0, enabled ? 3 : 1, 1);
+    m_playerGrid->setRowStretch(1, 1);
+    setPlayerControlsVisible(true);
+    if (!enabled && !m_toolSplitterSizes.isEmpty()) m_contentSplitter->setSizes(m_toolSplitterSizes);
+    const QSignalBlocker blocker(m_focusPlaybackButton);
+    m_focusPlaybackButton->setChecked(enabled);
+    m_focusPlaybackButton->setText(enabled ? tr("返回工具") : tr("专注播放"));
+    m_focusPlaybackButton->setToolTip(enabled ? tr("返回工具界面") : tr("专注播放"));
+    m_focusPlaybackButton->setIcon(displayModeIcon(this, enabled ? QStyle::SP_ArrowBack : QStyle::SP_TitleBarShadeButton));
+}
+
+void MainWindow::setPlayerControlsVisible(bool visible)
+{
+    if (!m_playerHeader || !m_playerControls) return;
+    m_playerControlsVisible = !m_isFocusPlayback || visible;
+    QWidget *focus = QApplication::focusWidget();
+    if (!m_playerControlsVisible
+        && (m_playerControls->isAncestorOf(focus) || m_playerHeader->isAncestorOf(focus))) setFocus();
+    m_playerHideTimer->stop();
+    m_playerHeader->setVisible(m_playerControlsVisible);
+    m_playerControls->setVisible(m_playerControlsVisible);
+    if (m_playerControlsVisible) {
+        m_playerHeader->raise();
+        m_playerControls->raise();
+        m_videoWidget->unsetCursor();
+        m_playerStage->unsetCursor();
+    } else {
+        m_videoWidget->setCursor(Qt::BlankCursor);
+        m_playerStage->setCursor(Qt::BlankCursor);
+    }
+    if (m_isFocusPlayback) {
+        m_playerCursorPosition = QCursor::pos();
+        m_playerControlsIdleClock.start();
+        m_playerHideTimer->start(kPlayerCursorSampleMs);
+    }
+    updatePlayerWaitNotice();
+}
+
+void MainWindow::updatePlayerWaitNotice()
+{
+    if (!m_playerWaitNotice) return;
+    const bool locating = m_isFrameSeekPending;
+    const bool indexing = m_isBuildingFrameIndex && !m_currentVideoPath.isEmpty();
+    if (!m_isFocusPlayback || m_mediaStatus == PlaybackTypes::InvalidMedia || (!locating && !indexing)) {
+        m_playerWaitClock.invalidate();
+        m_playerWaitNotice->hide();
+        return;
+    }
+    if (!m_playerWaitClock.isValid()) m_playerWaitClock.start();
+    if (m_playerControlsVisible || m_playerWaitClock.elapsed() < kPlayerWaitNoticeDelayMs) {
+        m_playerWaitNotice->hide();
+        return;
+    }
+
+    QString text;
+    if (locating) {
+        text = m_activeSeekUiFrameNumber > 0 ? tr("正在定位第 %1 帧").arg(m_activeSeekUiFrameNumber)
+                                            : tr("正在确认暂停画面");
+        if (m_playerSourceIndexFrames > 0) {
+            text += tr(" · 播放器已索引 %1 帧").arg(m_playerSourceIndexFrames);
+        }
+    } else {
+        text = tr("正在建立时间索引");
+        if (m_lastIndexProgress > 0) text += tr(" · 已解析 %1 帧").arg(m_lastIndexProgress);
+    }
+    constexpr int margin = 12;
+    const int maximumWidth = qMax(0, m_playerStage->width() - 2 * margin);
+    if (m_playerWaitNotice->text() != text || m_playerWaitNotice->maximumWidth() != maximumWidth) {
+        m_playerWaitNotice->setText(text);
+        m_playerWaitNotice->setMaximumWidth(maximumWidth);
+        m_playerWaitNotice->adjustSize();
+    }
+    if (m_playerWaitNotice->isHidden()) {
+#ifdef Q_OS_WIN
+        const HWND window = reinterpret_cast<HWND>(m_playerWaitNotice->winId());
+        const LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        constexpr LONG_PTR inputTransparent = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        if ((style & inputTransparent) != inputTransparent) {
+            SetLastError(ERROR_SUCCESS);
+            if (!SetWindowLongPtrW(window, GWL_EXSTYLE, style | inputTransparent)
+                && GetLastError() != ERROR_SUCCESS) return;
+        }
+        if (!SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) {
+            SetWindowLongPtrW(window, GWL_EXSTYLE, style);
+            return;
+        }
+#endif
+        m_playerWaitNotice->show();
+        m_playerWaitNotice->raise();
+    }
+}
+
+void MainWindow::trackPlayerCursor(const QPoint &position)
+{
+    if (position == m_playerCursorPosition) return;
+    m_playerCursorPosition = position;
+    if (isActiveWindow() && !QApplication::activeModalWidget() && !QApplication::activePopupWidget()
+        && m_playerStage->rect().contains(m_playerStage->mapFromGlobal(position))) {
+        if (m_playerControlsVisible) m_playerControlsIdleClock.start();
+        else wakePlayerControls();
+    }
+}
+
+void MainWindow::wakePlayerControls()
+{
+    if (m_isFocusPlayback) setPlayerControlsVisible(true);
+}
+
+void MainWindow::togglePlaybackFullScreen()
+{
+    clearFrameStepKeyState();
+    if (!isFullScreen()) {
+        m_focusBeforeFullScreen = m_isFocusPlayback;
+        m_beforeFullScreenState = windowState();
+        m_beforeFullScreenGeometry = saveGeometry();
+        setFocusPlayback(true);
+        m_changingDisplayMode = true;
+        showFullScreen();
+        m_changingDisplayMode = false;
+    } else {
+        m_changingDisplayMode = true;
+        if (m_beforeFullScreenState.testFlag(Qt::WindowMaximized)) showMaximized();
+        else {
+            showNormal();
+            restoreGeometry(m_beforeFullScreenGeometry);
+        }
+        m_changingDisplayMode = false;
+        setFocusPlayback(m_focusBeforeFullScreen);
+    }
+    const bool fullScreen = isFullScreen();
+    m_playbackFullScreenButton->setText(fullScreen ? tr("退出全屏") : tr("全屏"));
+    m_playbackFullScreenButton->setIcon(displayModeIcon(this,
+        fullScreen ? QStyle::SP_TitleBarNormalButton : QStyle::SP_TitleBarMaxButton));
+    m_playbackFullScreenButton->setToolTip(fullScreen ? tr("退出全屏（F11 或 Esc）") : tr("进入全屏（F11）"));
+    m_playbackFullScreenButton->setAccessibleName(m_playbackFullScreenButton->text());
+    wakePlayerControls();
 }
 
 QFrame *MainWindow::createHeader(QWidget *parentWidget)
@@ -2314,20 +2787,99 @@ QFrame *MainWindow::createHeader(QWidget *parentWidget)
 QFrame *MainWindow::createVideoPanel(QWidget *parentWidget)
 {
     auto *videoPanel = new QFrame(parentWidget);
+    m_videoPanel = videoPanel;
+    videoPanel->setObjectName(QStringLiteral("playerPanel"));
     videoPanel->setProperty("panel", true);
     videoPanel->setMinimumWidth(540);
     auto *panelLayout = new QVBoxLayout(videoPanel);
     panelLayout->setContentsMargins(14, 14, 14, 14);
     panelLayout->setSpacing(10);
 
-    auto *titleLabel = new QLabel(tr("播放预览"), videoPanel);
+    m_playerStage = new QWidget(videoPanel);
+    m_playerStage->setObjectName(QStringLiteral("playerStage"));
+    m_playerGrid = new QGridLayout(m_playerStage);
+    m_playerGrid->setContentsMargins(0, 0, 0, 0);
+    m_playerGrid->setSpacing(0);
+    panelLayout->addWidget(m_playerStage, 1);
+    m_playerHeader = new QFrame(m_playerStage);
+    m_playerHeader->setObjectName(QStringLiteral("playerHeader"));
+    m_playerHeader->setAttribute(Qt::WA_NativeWindow);
+    m_playerHeader->setStyleSheet(QStringLiteral("QFrame#playerHeader {background:#101112;border:0;border-radius:0;}"));
+    auto *titleLabel = new QLabel(tr("播放预览"), m_playerHeader);
+    m_playerTitle = titleLabel;
     titleLabel->setProperty("role", QStringLiteral("sectionTitle"));
-    panelLayout->addWidget(titleLabel);
-
-    setupVideoArea(videoPanel, panelLayout);
-    setupControlArea(videoPanel, panelLayout);
-    setupFrameControlArea(videoPanel, panelLayout);
-    setupPathArea(videoPanel, panelLayout);
+    auto *titleLayout = new QHBoxLayout(m_playerHeader);
+    titleLayout->setContentsMargins(10, 6, 10, 6);
+    titleLayout->addWidget(titleLabel);
+    titleLayout->addStretch();
+    m_playerOpenButton = new QPushButton(m_playerHeader);
+    m_playerOpenButton->setObjectName(QStringLiteral("playerOpenButton"));
+    m_playerOpenButton->setFixedWidth(48);
+    m_playerOpenButton->setIcon(loadIcon(QStringLiteral(":/icons/browse.svg")));
+    m_playerOpenButton->setToolTip(tr("选择视频（Ctrl+O）"));
+    m_playerOpenButton->setAccessibleName(tr("选择视频"));
+    titleLayout->addWidget(m_playerOpenButton);
+    connect(m_playerOpenButton, &QPushButton::clicked, this, &MainWindow::openVideo);
+    m_focusPlaybackButton = new QPushButton(tr("专注播放"), videoPanel);
+    m_focusPlaybackButton->setObjectName(QStringLiteral("focusPlaybackButton"));
+    m_focusPlaybackButton->setCheckable(true);
+    m_focusPlaybackButton->setMinimumWidth(112);
+    m_focusPlaybackButton->setIcon(displayModeIcon(this, QStyle::SP_TitleBarShadeButton));
+    m_focusPlaybackButton->setToolTip(tr("专注播放"));
+    m_playbackFullScreenButton = new QPushButton(tr("全屏"), m_playerHeader);
+    m_playbackFullScreenButton->setObjectName(QStringLiteral("playbackFullScreenButton"));
+    m_playbackFullScreenButton->setFixedWidth(112);
+    m_playbackFullScreenButton->setIcon(displayModeIcon(this, QStyle::SP_TitleBarMaxButton));
+    m_playbackFullScreenButton->setToolTip(tr("进入全屏（F11）"));
+    m_playbackFullScreenButton->setAccessibleName(m_playbackFullScreenButton->text());
+    titleLayout->addWidget(m_focusPlaybackButton);
+    titleLayout->addWidget(m_playbackFullScreenButton);
+    connect(m_focusPlaybackButton, &QPushButton::toggled, this, &MainWindow::setFocusPlayback);
+    connect(m_playbackFullScreenButton, &QPushButton::clicked, this, &MainWindow::togglePlaybackFullScreen);
+    m_playerGrid->addWidget(m_playerHeader, 0, 0, Qt::AlignTop);
+    m_playerControls = new QFrame(m_playerStage);
+    m_playerControls->setObjectName(QStringLiteral("playerControls"));
+    m_playerControls->setAttribute(Qt::WA_NativeWindow);
+    m_playerControls->setStyleSheet(QStringLiteral("QFrame#playerControls {background:#101112;border:0;border-radius:0;}"));
+    auto *controlsLayout = new QVBoxLayout(m_playerControls);
+    controlsLayout->setContentsMargins(10, 6, 10, 8);
+    controlsLayout->setSpacing(6);
+    setupVideoArea(m_playerControls, controlsLayout);
+    setupControlArea(m_playerControls, controlsLayout);
+    setupFrameControlArea(m_playerControls, controlsLayout);
+    setupPathArea(m_playerControls, controlsLayout);
+    m_playerGrid->addWidget(m_playerControls, 2, 0, Qt::AlignBottom);
+    m_playerGrid->setRowStretch(1, 1);
+    m_playerWaitNotice = new QLabel(m_playerStage);
+    m_playerWaitNotice->setObjectName(QStringLiteral("playerWaitNotice"));
+    m_playerWaitNotice->setWindowFlag(Qt::WindowTransparentForInput);
+    m_playerWaitNotice->setAttribute(Qt::WA_NativeWindow);
+    m_playerWaitNotice->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_playerWaitNotice->setTextFormat(Qt::PlainText);
+    m_playerWaitNotice->setWordWrap(true);
+    m_playerWaitNotice->setStyleSheet(QStringLiteral(
+        "QLabel#playerWaitNotice { background:#101112; color:#f4ead6; "
+        "border:1px solid #5a4628; border-radius:6px; padding:6px 10px; }"));
+    m_playerWaitNotice->move(12, 12);
+    m_playerWaitNotice->hide();
+    m_playerHideTimer = new QTimer(this);
+    connect(m_playerHideTimer, &QTimer::timeout, this, [this] {
+        if (!m_isFocusPlayback) return;
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+        if (!m_isolatingVisualInput)
+#endif
+            trackPlayerCursor(QCursor::pos());
+    updatePlayerWaitNotice();
+        if (!m_playerControlsVisible) return;
+        QWidget *focus = QApplication::focusWidget();
+        if (!m_hasMedia || m_isChoosingVideo || QApplication::activeModalWidget() || QApplication::activePopupWidget()
+            || m_progressSlider->isSliderDown() || m_volumeSlider->isSliderDown()
+            || qobject_cast<QLineEdit *>(focus) || qobject_cast<QAbstractSpinBox *>(focus)) {
+            m_playerControlsIdleClock.start();
+            return;
+        }
+        if (m_playerControlsIdleClock.elapsed() >= kPlayerControlsIdleMs) setPlayerControlsVisible(false);
+    });
 
     return videoPanel;
 }
@@ -2843,18 +3395,20 @@ QLabel *MainWindow::addInfoRow(QGridLayout *layout,
 
 void MainWindow::setupVideoArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
 {
-    auto *videoFrame = new QFrame(parentWidget);
+    auto *videoFrame = new QFrame(m_playerStage);
+    m_videoFrame = videoFrame;
     videoFrame->setObjectName(QStringLiteral("videoFrame"));
     auto *videoLayout = new QVBoxLayout(videoFrame);
     videoLayout->setContentsMargins(1, 1, 1, 1);
 
-    m_videoWidget = new QVideoWidget(videoFrame);
+    m_videoWidget = m_playerController->createVideoOutput(videoFrame);
     m_videoWidget->setObjectName(QStringLiteral("videoWidget"));
     m_videoWidget->setMinimumSize(480, 270);
     m_videoWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     videoLayout->addWidget(m_videoWidget);
 
     m_progressSlider = new QSlider(Qt::Horizontal, parentWidget);
+    m_progressSlider->setToolTip(tr("播放进度"));
     m_progressSlider->setObjectName(QStringLiteral("progressSlider"));
     m_progressSlider->setRange(0, kProgressMaximum);
 
@@ -2871,7 +3425,7 @@ void MainWindow::setupVideoArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
     playbackInfoLayout->addStretch();
     playbackInfoLayout->addWidget(m_timeLabel);
 
-    mainLayout->addWidget(videoFrame, 1);
+    m_playerGrid->addWidget(videoFrame, 1, 0);
     mainLayout->addLayout(playbackInfoLayout);
     mainLayout->addWidget(m_progressSlider);
 }
@@ -2882,19 +3436,24 @@ void MainWindow::setupControlArea(QWidget *parentWidget, QVBoxLayout *mainLayout
 
     m_playButton = new QPushButton(tr("播放"), parentWidget);
     m_playButton->setObjectName(QStringLiteral("playButton"));
+    m_playButton->setToolTip(tr("播放（空格）"));
     m_playButton->setProperty("primary", true);
     m_pauseButton = new QPushButton(tr("暂停"), parentWidget);
     m_pauseButton->setObjectName(QStringLiteral("pauseButton"));
+    m_pauseButton->setToolTip(tr("暂停（空格）"));
     m_stopButton = new QPushButton(tr("停止"), parentWidget);
     m_stopButton->setObjectName(QStringLiteral("stopButton"));
+    m_stopButton->setToolTip(tr("停止播放"));
     m_muteButton = new QPushButton(tr("静音"), parentWidget);
     m_muteButton->setObjectName(QStringLiteral("muteButton"));
+    m_muteButton->setToolTip(m_muteButton->text());
     m_muteButton->setCheckable(true);
 
     auto *volumeLabel = new QLabel(tr("音量"), parentWidget);
     volumeLabel->setProperty("role", QStringLiteral("fieldLabel"));
     m_volumeSlider = new QSlider(Qt::Horizontal, parentWidget);
     m_volumeSlider->setObjectName(QStringLiteral("volumeSlider"));
+    m_volumeSlider->setToolTip(tr("调节音量"));
     m_volumeSlider->setRange(0, 100);
     m_volumeSlider->setValue(kDefaultVolume);
     m_volumeSlider->setMaximumWidth(180);
@@ -2926,6 +3485,7 @@ void MainWindow::setupFrameControlArea(QWidget *parentWidget,
     frameNumberLabel->setProperty("role", QStringLiteral("fieldLabel"));
     m_frameNumberEdit = new QLineEdit(parentWidget);
     m_frameNumberEdit->setObjectName(QStringLiteral("frameNumberEdit"));
+    m_frameNumberEdit->setToolTip(tr("输入要定位的帧号"));
     m_frameNumberEdit->setPlaceholderText(QStringLiteral("—"));
     m_frameNumberEdit->setAlignment(Qt::AlignCenter);
     m_frameNumberEdit->setMinimumWidth(100);
@@ -2933,6 +3493,7 @@ void MainWindow::setupFrameControlArea(QWidget *parentWidget,
     m_frameNumberEdit->setValidator(m_frameNumberValidator);
     m_seekFrameButton = new QPushButton(tr("跳转"), parentWidget);
     m_seekFrameButton->setObjectName(QStringLiteral("seekFrameButton"));
+    m_seekFrameButton->setToolTip(tr("跳转到输入的帧号"));
     m_seekFrameButton->setProperty("primary", true);
 
     frameControlLayout->addWidget(m_previousFrameButton);
@@ -2941,23 +3502,44 @@ void MainWindow::setupFrameControlArea(QWidget *parentWidget,
     frameControlLayout->addWidget(frameNumberLabel);
     frameControlLayout->addWidget(m_frameNumberEdit);
     frameControlLayout->addWidget(m_seekFrameButton);
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    m_pixelPointButton = new QPushButton(tr("像素标点"), parentWidget);
+    m_pixelPointButton->setObjectName(QStringLiteral("pixelPointButton"));
+    m_pixelPointButton->setToolTip(tr("在已确认的暂停帧上标点"));
+    connect(m_pixelPointButton, &QPushButton::clicked, this, &MainWindow::openPixelPointTool);
+    frameControlLayout->addWidget(m_pixelPointButton);
+#endif
     frameControlLayout->addStretch();
+    m_playerPngButton = new QPushButton(parentWidget);
+    m_playerPngButton->setObjectName(QStringLiteral("playerPngButton"));
+    m_playerPngButton->setFixedWidth(48);
+    m_playerPngButton->setIcon(loadIcon(QStringLiteral(":/icons/export.svg")));
+    m_playerPngButton->setToolTip(tr("保存当前帧PNG"));
+    m_playerPngButton->setAccessibleName(tr("保存当前帧PNG"));
+    m_playerPngButton->setVisible(false);
+    connect(m_playerPngButton, &QPushButton::clicked, this, &MainWindow::exportCurrentFrame);
+    frameControlLayout->addWidget(m_playerPngButton);
 
     mainLayout->addLayout(frameControlLayout);
 }
 
 void MainWindow::setupPathArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
 {
-    auto *pathLayout = new QHBoxLayout;
+    m_pathArea = new QWidget(parentWidget);
+    auto *pathLayout = new QHBoxLayout(m_pathArea);
+    pathLayout->setContentsMargins(0, 0, 0, 0);
 
     auto *pathLabel = new QLabel(tr("视频路径"), parentWidget);
     pathLabel->setProperty("role", QStringLiteral("fieldLabel"));
     m_pathEdit = new QLineEdit(parentWidget);
     m_pathEdit->setObjectName(QStringLiteral("pathEdit"));
     m_pathEdit->setReadOnly(true);
-    m_pathEdit->setPlaceholderText(tr("尚未选择视频"));
+    m_pathEdit->setPlaceholderText(tr("点击打开或拖入一个视频文件"));
+    m_pathEdit->setToolTip(tr("可将一个本地视频拖到窗口中打开，支持 %1 等格式。")
+        .arg(kVideoExtensions.join(QStringLiteral("、")).toUpper()));
     m_openButton = new QPushButton(tr("浏览…"), parentWidget);
     m_openButton->setObjectName(QStringLiteral("openButton"));
+    m_openButton->setToolTip(tr("选择视频（Ctrl+O）"));
     m_openButton->setProperty("primary", true);
 
     pathLayout->addWidget(pathLabel);
@@ -2970,7 +3552,7 @@ void MainWindow::setupPathArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
     m_frameIndexStatusLabel->setProperty("role", QStringLiteral("muted"));
     m_frameIndexStatusLabel->setWordWrap(true);
 
-    mainLayout->addLayout(pathLayout);
+    mainLayout->addWidget(m_pathArea);
     mainLayout->addWidget(m_statusLabel);
     mainLayout->addWidget(m_frameIndexStatusLabel);
 }
@@ -3125,6 +3707,7 @@ bool MainWindow::verifyResources() const
 void MainWindow::setupPlaybackDiagnostics()
 {
 #ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    setupBasicPlaybackVerification();
     const QStringList arguments = QCoreApplication::arguments();
     const int diagnosticIndex = arguments.indexOf(
         QStringLiteral("--diagnose-playback"));
@@ -3142,6 +3725,2128 @@ void MainWindow::setupPlaybackDiagnostics()
             });
         }
     }
+#endif
+}
+
+void MainWindow::setupBasicPlaybackVerification()
+{
+#if defined(VIDEOMAGIC_PLAYBACK_DIAGNOSTICS) && defined(VIDEOMAGIC_USE_LIBMPV)
+    const QStringList arguments = QCoreApplication::arguments();
+    const int argumentIndex = arguments.indexOf(
+        QStringLiteral("--verify-basic-playback-controls"));
+    if (argumentIndex < 0) {
+        return;
+    }
+    if (argumentIndex + 2 >= arguments.size()) {
+        QTimer::singleShot(0, this, []() { QCoreApplication::exit(2); });
+        return;
+    }
+    struct VerificationState {
+        int phase = 0;
+        QElapsedTimer clock;
+        QJsonArray observations;
+    };
+    const auto state = std::make_shared<VerificationState>();
+    state->clock.start();
+    const QString source = arguments.at(argumentIndex + 1);
+    const QString reportPath = arguments.at(argumentIndex + 2);
+    auto *timer = new QTimer(this);
+    timer->setInterval(20);
+    const auto finish = [this, timer, state, reportPath](const QString &error) {
+        timer->stop();
+        QSaveFile report(reportPath);
+        const QByteArray bytes = QJsonDocument(QJsonObject{
+            {QStringLiteral("complete"), error.isEmpty()},
+            {QStringLiteral("error"), error},
+            {QStringLiteral("backend"), QStringLiteral("libmpv")},
+            {QStringLiteral("phase"), state->phase},
+            {QStringLiteral("observations"), state->observations},
+            {QStringLiteral("position_ms"), m_position},
+            {QStringLiteral("next_enabled"), m_nextFrameButton->isEnabled()},
+            {QStringLiteral("step_allowed"), canUseFrameStepKeys()},
+            {QStringLiteral("status_text"), m_statusLabel->text()},
+            {QStringLiteral("precise_frame_access"), m_playerController->supportsPreciseFrameAccess()},
+            {QStringLiteral("export_current_enabled"), m_exportFrameButton->isEnabled()}}).toJson();
+        const bool written = report.open(QIODevice::WriteOnly)
+            && report.write(bytes) == bytes.size() && report.commit();
+        m_playerController->pause();
+        QCoreApplication::exit(error.isEmpty() && written ? 0 : 2);
+    };
+    connect(timer, &QTimer::timeout, this, [this, state, finish]() {
+        if (state->clock.elapsed() > 30000) {
+            finish(QStringLiteral("main window playback controls timeout"));
+            return;
+        }
+        if (m_playerController->supportsPreciseFrameAccess()
+            || m_frameNumberEdit->isEnabled() || m_seekFrameButton->isEnabled()
+            || m_exportFrameButton->isEnabled()) {
+            finish(QStringLiteral("basic playback enabled a precise-frame control"));
+            return;
+        }
+        const auto observe = [this, state](const QString &action) {
+            state->observations.append(QJsonObject{
+                {QStringLiteral("action"), action},
+                {QStringLiteral("position_ms"), m_position},
+                {QStringLiteral("state"), playbackStateText(m_playbackState)}});
+        };
+        if (state->phase == 0 && m_hasMedia && m_playButton->isEnabled()
+            && m_nextFrameButton->isEnabled()) {
+            m_playButton->click();
+            state->phase = 1;
+        } else if (state->phase == 1 && m_playbackState == PlaybackTypes::PlayingState
+                   && m_position >= 200) {
+            observe(QStringLiteral("play"));
+            pauseVideo();
+            state->phase = 2;
+        } else if (state->phase == 2 && m_playbackState == PlaybackTypes::PausedState) {
+            observe(QStringLiteral("pause"));
+            m_playerController->setPosition(2000);
+            state->phase = 3;
+        } else if (state->phase == 3 && std::abs(m_position - 2000) <= 1) {
+            observe(QStringLiteral("seek"));
+            m_nextFrameButton->click();
+            state->phase = 4;
+        } else if (state->phase == 4 && std::abs(m_position - 2040) <= 1
+                   && m_playbackState == PlaybackTypes::PausedState) {
+            observe(QStringLiteral("button-next"));
+            activateWindow();
+            setFocus();
+            QKeyEvent press(QEvent::KeyPress, Qt::Key_D, Qt::NoModifier);
+            QKeyEvent release(QEvent::KeyRelease, Qt::Key_D, Qt::NoModifier);
+            QApplication::sendEvent(this, &press);
+            QApplication::sendEvent(this, &release);
+            state->phase = 5;
+        } else if (state->phase == 5 && std::abs(m_position - 2000) <= 1
+                   && m_playbackState == PlaybackTypes::PausedState) {
+            observe(QStringLiteral("key-back"));
+            finish(QString());
+        }
+    });
+    QTimer::singleShot(0, this, [this, source, timer, finish]() {
+        m_playerController->setMuted(true);
+        if (!loadVideoFile(source)) {
+            finish(QStringLiteral("cannot load verification source"));
+            return;
+        }
+        timer->start();
+    });
+#endif
+}
+
+void MainWindow::setupIndexedLocationVerification()
+{
+#if defined(VIDEOMAGIC_PLAYBACK_DIAGNOSTICS) && defined(VIDEOMAGIC_LIBMPV_INDEXED)
+    const QStringList arguments = QCoreApplication::arguments();
+    const int argumentIndex = arguments.indexOf(QStringLiteral("--verify-indexed-location"));
+    if (argumentIndex < 0) {
+        return;
+    }
+    if (argumentIndex + 2 >= arguments.size()) {
+        QTimer::singleShot(0, this, []() { QCoreApplication::exit(2); });
+        return;
+    }
+    QFile planFile(arguments.at(argumentIndex + 1));
+    if (!planFile.open(QIODevice::ReadOnly)) {
+        QTimer::singleShot(0, this, []() { QCoreApplication::exit(2); });
+        return;
+    }
+    const QJsonObject plan = QJsonDocument::fromJson(planFile.readAll()).object();
+    const bool dialogMode = arguments.contains(QStringLiteral("--verify-png-dialog"));
+    const bool stepMode = arguments.contains(QStringLiteral("--verify-indexed-step"));
+    m_isolatingVisualInput = stepMode && plan.value(QStringLiteral("capture_desktop")).toBool(true)
+        && plan.value(QStringLiteral("visual_topmost")).toBool();
+    const QString reportPath = arguments.at(argumentIndex + 2);
+    struct VerificationState {
+        int phase = 0;
+        int invalidSamples = 0;
+        qint64 originalFile = -1;
+        QElapsedTimer clock;
+        QJsonArray identities;
+        QJsonArray pngChecks;
+        QJsonArray dialogChecks;
+        QJsonArray stepChecks;
+        int stepIndex = 0;
+        qint64 stepTarget = -1;
+        QJsonObject stepBefore;
+        QElapsedTimer holdClock;
+        QElapsedTimer holdQuietClock;
+        QJsonArray holdIdentities;
+        int holdKey = 0;
+        FrameIndex deferredTimeIndex;
+        QSize redrawSize;
+        bool redrawRestored = false;
+        WId displayVideoWindow = 0;
+        QSize displayVideoSize;
+        QRect displayVideoRect;
+        bool displayWasFocused = false;
+        bool displayPlaying = false;
+        bool displayExpectedFocus = false;
+        bool displayExpectedFullScreen = false;
+        bool displayExpectedControls = true;
+        qint64 displayPosition = 0;
+        qint64 savedIndexProgress = 0;
+        QString expectedWaitText;
+        qint64 previewTargetMs = 0;
+        qint64 previewPrefixFrames = 0;
+    };
+    const auto state = std::make_shared<VerificationState>();
+    state->clock.start();
+    auto *timer = new QTimer(this);
+    timer->setInterval(20);
+    const auto finish = [this, timer, state, reportPath](const QString &error) {
+        timer->stop();
+        QSaveFile report(reportPath);
+        const QByteArray bytes = QJsonDocument(QJsonObject{
+            {QStringLiteral("complete"), error.isEmpty()}, {QStringLiteral("error"), error},
+            {QStringLiteral("phase"), state->phase},
+            {QStringLiteral("identities"), state->identities},
+            {QStringLiteral("png_checks"), state->pngChecks},
+            {QStringLiteral("dialog_checks"), state->dialogChecks},
+            {QStringLiteral("step_checks"), state->stepChecks},
+            {QStringLiteral("step_index"), state->stepIndex},
+            {QStringLiteral("hold_state"), QJsonObject{
+                {QStringLiteral("d_pressed"), m_isDKeyPressed},
+                {QStringLiteral("f_pressed"), m_isFKeyPressed},
+                {QStringLiteral("continuous"), m_isFrameStepContinuous},
+                {QStringLiteral("timer_active"), m_frameStepHoldTimer->isActive()},
+                {QStringLiteral("seek_pending"), m_isFrameSeekPending},
+                {QStringLiteral("seeking"), m_isSeeking},
+                {QStringLiteral("allowed"), canUseFrameStepKeys()},
+                {QStringLiteral("confirmations"), state->holdIdentities}}},
+            {QStringLiteral("cancel_invalid_samples"), state->invalidSamples},
+            {QStringLiteral("ui_frame"), m_currentUiFrameNumber},
+            {QStringLiteral("identity"), m_playerController->confirmedSourceFrame()},
+            {QStringLiteral("status_text"), m_statusLabel->text()},
+            {QStringLiteral("precise_frame_access"), m_playerController->supportsPreciseFrameAccess()},
+            {QStringLiteral("export_current_enabled"), m_exportFrameButton->isEnabled()}}).toJson();
+        const bool written = report.open(QIODevice::WriteOnly)
+            && report.write(bytes) == bytes.size() && report.commit();
+        QCoreApplication::exit(error.isEmpty() && written ? 0 : 2);
+    };
+    disconnect(m_playerController, &VideoPlayerController::errorOccurred,
+               this, &MainWindow::handleMediaError);
+    connect(m_playerController, &VideoPlayerController::errorOccurred,
+            this, [finish](PlaybackTypes::Error, const QString &message) {
+        finish(QStringLiteral("indexed wiring playback error: ") + message);
+    });
+    connect(m_playerController, &VideoPlayerController::sourceFrameLocationFailed,
+            this, [finish](const QString &message) {
+        finish(QStringLiteral("indexed wiring location error: ") + message);
+    });
+    connect(m_playerController, &VideoPlayerController::sourceFrameIdentityChanged,
+            this, [this, state, finish](const QJsonObject &identity) {
+        if ((state->phase == 54 || state->phase == 55) && identity.value(QStringLiteral("valid")).toBool()) {
+            state->holdIdentities.append(identity);
+            return;
+        }
+        if ((state->phase == 50 || state->phase == 51) && identity.value(QStringLiteral("valid")).toBool()) {
+            if (!m_playerController->sourceFrameMatches(identity)) {
+                finish(QStringLiteral("auto-pause identity was not actually submitted"));
+                return;
+            }
+            if (!state->holdIdentities.isEmpty()) {
+                const QJsonObject previous = state->holdIdentities.last().toObject();
+                if (identity.value(QStringLiteral("file-id")) != previous.value(QStringLiteral("file-id"))
+                    || identity.value(QStringLiteral("request-id")) == previous.value(QStringLiteral("request-id"))
+                    || identity.value(QStringLiteral("source-ordinal")).toInteger(-1)
+                    != previous.value(QStringLiteral("source-ordinal")).toInteger(-1)
+                        + (state->holdKey == Qt::Key_D ? -1 : 1)) {
+                    finish(QStringLiteral("auto-pause step was not adjacent to paused frame"));
+                    return;
+                }
+            }
+            state->holdIdentities.append(identity);
+            return;
+        }
+        if ((state->phase != 45 && state->phase != 46)
+            || !identity.value(QStringLiteral("valid")).toBool()) return;
+        const int direction = state->holdKey == Qt::Key_D ? -1 : 1;
+        const QJsonObject previous = state->holdIdentities.isEmpty()
+            ? state->stepBefore : state->holdIdentities.last().toObject();
+        if (!m_playerController->sourceFrameMatches(identity)
+            || identity.value(QStringLiteral("file-id")) != previous.value(QStringLiteral("file-id"))
+            || identity.value(QStringLiteral("request-id")) == previous.value(QStringLiteral("request-id"))
+            || identity.value(QStringLiteral("source-ordinal")).toInteger(-1)
+                != previous.value(QStringLiteral("source-ordinal")).toInteger(-1) + direction
+            || (!state->holdIdentities.isEmpty()
+                && state->holdClock.elapsed() < kFrameStepHoldThresholdMs)) {
+            finish(QStringLiteral("held key skipped a source frame or repeated before threshold"));
+            return;
+        }
+        state->holdIdentities.append(identity);
+    });
+    connect(m_playerController, &VideoPlayerController::sourceFrameImageFinished,
+            this, [this, state, plan, finish](quint64, const QImage &image,
+                                            const QJsonObject &, const QJsonObject &, int error) {
+        if (state->phase != 7 && state->phase != 10 && state->phase != 13) return;
+        if (error < 0 || image.isNull() || !m_pngEncoding) {
+            finish(QStringLiteral("cannot exercise PNG pre-commit invalidation"));
+            return;
+        }
+        if (state->phase == 7) {
+            if (!m_cancelExportButton->isEnabled()) {
+                finish(QStringLiteral("PNG cancel control is disabled"));
+                return;
+            }
+            m_cancelExportButton->click();
+            state->phase = 8;
+        } else if (state->phase == 10) {
+            playVideo();
+            state->phase = 11;
+        } else {
+            if (!loadVideoFile(plan.value(QStringLiteral("replacement")).toString())) {
+                finish(QStringLiteral("cannot replace media during PNG encoding"));
+                return;
+            }
+            state->phase = 14;
+        }
+    });
+    auto *backend = m_playerController->findChild<MpvPlaybackBackend *>();
+    connect(timer, &QTimer::timeout, this, [this, state, plan, finish, reportPath, dialogMode, stepMode, backend]() {
+        if (state->clock.elapsed() > 60000) {
+            finish(QStringLiteral("indexed wiring timeout"));
+            return;
+        }
+        const QJsonObject identity = m_playerController->confirmedSourceFrame();
+        if (m_playerController->supportsPreciseFrameAccess()
+            || (m_exportFrameButton->isEnabled() && !canRequestPreviewPng()
+                && !m_playerController->sourceFrameMatches(identity))) {
+            finish(QStringLiteral("PNG export enabled without confirmed identity"));
+            return;
+        }
+        const QDir pngDirectory(plan.value(QStringLiteral("png_directory")).toString());
+        const bool pngMode = !plan.value(QStringLiteral("png_directory")).toString().isEmpty();
+        const bool exportIdle = !m_isExporting && !m_pngEncoding
+            && !m_playerController->isSourceFrameImagePending();
+        const auto validatePng = [this, state, pngDirectory](const QString &name) {
+            const QString path = pngDirectory.filePath(name);
+            const QImage png(path);
+            const QJsonObject recorded = QJsonDocument::fromJson(
+                png.text(QStringLiteral("VideoMagic.Identity")).toUtf8()).object();
+            if (png.isNull() || recorded != state->identities.last().toObject()
+                || png.text(QStringLiteral("VideoMagic.SourcePath")) != m_currentVideoPath
+                || png.text(QStringLiteral("VideoMagic.UiFrame")).toLongLong() != m_currentUiFrameNumber) {
+                return false;
+            }
+            state->pngChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("saved")},
+                {QStringLiteral("path"), path}, {QStringLiteral("identity"), recorded},
+                {QStringLiteral("width"), png.width()}, {QStringLiteral("height"), png.height()}});
+            return true;
+        };
+        const auto absentPng = [state, pngDirectory](const QString &name) {
+            const QString path = pngDirectory.filePath(name);
+            if (QFileInfo::exists(path)) return false;
+            state->pngChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("discarded")},
+                {QStringLiteral("path"), path}});
+            return true;
+        };
+        const bool ready = m_hasMedia && hasUsableFrameIndex() && m_frameNumberEdit->isEnabled();
+        const qint64 target = plan.value((state->phase == 4 || state->phase == 5 || state->phase == 15)
+            ? QStringLiteral("replacement_ui_frame") : QStringLiteral("ui_frame")).toInteger(-1);
+        const auto locate = [this, target]() {
+            m_frameNumberEdit->setText(QString::number(target));
+            m_seekFrameButton->click();
+        };
+        if (stepMode && state->phase >= 40) {
+            const QJsonArray steps = plan.value(QStringLiteral("steps")).toArray();
+            if (state->stepIndex >= steps.size()) {
+                finish(steps.isEmpty() ? QStringLiteral("empty indexed step plan") : QString());
+                return;
+            }
+            const QJsonObject action = steps.at(state->stepIndex).toObject();
+            const QString kind = action.value(QStringLiteral("kind")).toString();
+            const auto record = [this, state, &kind]() {
+                state->stepChecks.append(QJsonObject{{QStringLiteral("kind"), kind},
+                    {QStringLiteral("identity"), m_playerController->confirmedSourceFrame()},
+                    {QStringLiteral("ui_frame"), m_currentUiFrameNumber},
+                    {QStringLiteral("previous_enabled"), m_previousFrameButton->isEnabled()},
+                    {QStringLiteral("next_enabled"), m_nextFrameButton->isEnabled()},
+                    {QStringLiteral("export_enabled"), m_exportFrameButton->isEnabled()}});
+                ++state->stepIndex;
+                state->phase = 40;
+            };
+            const auto key = [this](int value, bool repeated = false,
+                                    Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+                QKeyEvent press(QEvent::KeyPress, value, modifiers, QString(), repeated);
+                QKeyEvent release(QEvent::KeyRelease, value, modifiers);
+                QWidget *receiver = QApplication::focusWidget();
+                if (!receiver || (receiver != this && !isAncestorOf(receiver))) {
+                    receiver = this;
+                }
+                QApplication::sendEvent(receiver, &press);
+                if (!repeated) QApplication::sendEvent(receiver, &release);
+            };
+            const auto heldKey = [this, state](QEvent::Type type) {
+                QKeyEvent event(type, state->holdKey, Qt::NoModifier);
+                QWidget *receiver = QApplication::focusWidget();
+                if (!receiver || (receiver != this && !isAncestorOf(receiver))) receiver = this;
+                QApplication::sendEvent(receiver, &event);
+            };
+            const bool overlayToggle = kind == QStringLiteral("overlay-hide")
+                || kind == QStringLiteral("overlay-show");
+            const bool overlayIdle = kind == QStringLiteral("overlay-idle");
+            const bool overlayDrag = kind == QStringLiteral("overlay-drag");
+            const bool overlayMouse = kind == QStringLiteral("overlay-mouse");
+            const bool overlayCursor = kind == QStringLiteral("overlay-cursor");
+            const bool overlayEdit = kind == QStringLiteral("overlay-edit");
+            const bool overlayWait = kind == QStringLiteral("overlay-wait-notice");
+            const bool overlayAction = overlayToggle || overlayIdle || overlayDrag || overlayMouse
+                || overlayCursor || overlayEdit || overlayWait;
+            if (state->phase == 49) {
+                if (state->holdClock.elapsed() < (overlayIdle || overlayDrag
+                    ? kPlayerControlsIdleMs + 3 * kPlayerCursorSampleMs
+                    : overlayWait ? kPlayerWaitNoticeDelayMs + 2 * kPlayerCursorSampleMs : 400)) return;
+                if (overlayDrag) m_volumeSlider->setSliderDown(false);
+                if (m_playerHeader->isVisible() != state->displayExpectedControls
+                    || m_playerControls->isVisible() != state->displayExpectedControls) {
+                    finish(QStringLiteral("playback controls visibility did not hold: expected=%1 actual=%2 cursor_moved=%3 focus=%4")
+                        .arg(state->displayExpectedControls).arg(m_playerControlsVisible)
+                        .arg(QCursor::pos() != m_playerCursorPosition)
+                        .arg(QApplication::focusWidget() ? QApplication::focusWidget()->objectName() : QString()));
+                    return;
+                }
+                if (m_videoWidget->winId() != state->displayVideoWindow
+                    || m_isFocusPlayback != state->displayExpectedFocus
+                    || isFullScreen() != state->displayExpectedFullScreen
+                    || m_headerFrame->isVisible() == m_isFocusPlayback
+                    || m_toolsPanel->isVisible() == m_isFocusPlayback
+                    || m_pathArea->isVisible() == m_isFocusPlayback
+                    || m_playerPngButton->isVisible() != (m_isFocusPlayback && state->displayExpectedControls)
+                    || m_playerPngButton->isEnabled() != m_exportFrameButton->isEnabled()
+                    || (m_isFrameSeekPending && !overlayWait)
+                    || (state->displayPlaying
+                        ? m_playbackState != PlaybackTypes::PlayingState
+                            || !identity.isEmpty() || m_position < state->displayPosition
+                        : m_playbackState != PlaybackTypes::PausedState
+                            || identity != state->stepBefore
+                            || !m_playerController->sourceFrameMatches(identity))) {
+                    finish(QStringLiteral("display mode changed playback identity, native output or controls"));
+                    return;
+                }
+                if (overlayAction && QRect(m_videoWidget->mapTo(this, QPoint()), m_videoWidget->size())
+                    != state->displayVideoRect) {
+                    finish(QStringLiteral("toggling playback controls changed video geometry"));
+                    return;
+                }
+                if (m_playerWaitNotice->isVisible() != overlayWait
+                    || (overlayWait && (m_playerWaitNotice->text() != state->expectedWaitText
+                        || !m_playerStage->rect().contains(m_playerWaitNotice->geometry())))) {
+                    finish(QStringLiteral("wait notice visibility, message or bounds were incorrect"));
+                    return;
+                }
+                if ((kind == QStringLiteral("display-maximize") && !isMaximized())
+                    || (kind == QStringLiteral("fullscreen-off")
+                        && m_beforeFullScreenState.testFlag(Qt::WindowMaximized) && !isMaximized())) {
+                    finish(QStringLiteral("display mode did not preserve maximized state"));
+                    return;
+                }
+                if (!state->displayWasFocused && m_isFocusPlayback
+                    && qint64(m_videoWidget->width()) * m_videoWidget->height()
+                        <= qint64(state->displayVideoSize.width()) * state->displayVideoSize.height()) {
+                    finish(QStringLiteral("focus mode did not enlarge the video surface"));
+                    return;
+                }
+                const QRect content = centralWidget()->rect();
+                for (QWidget *control : QList<QWidget *>{m_playButton, m_pauseButton,
+                         m_previousFrameButton, m_nextFrameButton, m_frameNumberEdit,
+                         m_volumeSlider, m_focusPlaybackButton, m_playbackFullScreenButton,
+                         m_playerOpenButton, m_stopButton, m_muteButton, m_seekFrameButton}) {
+                    if (control->toolTip().isEmpty()) {
+                        finish(QStringLiteral("missing playback tooltip: %1").arg(control->objectName()));
+                        return;
+                    }
+                    if (control->isVisible() != state->displayExpectedControls
+                        || (control->isVisible() && !content.contains(
+                            QRect(control->mapTo(centralWidget(), QPoint()), control->size())))) {
+                        finish(QStringLiteral("display mode clipped a playback control"));
+                        return;
+                    }
+                }
+                const QString fullScreenLabel = isFullScreen() ? tr("退出全屏") : tr("全屏");
+                if (m_playbackFullScreenButton->text() != fullScreenLabel
+                    || m_playbackFullScreenButton->accessibleName() != fullScreenLabel
+                    || m_playbackFullScreenButton->sizeHint().width() > m_playbackFullScreenButton->width()) {
+                    finish(QStringLiteral("fullscreen control label or size did not match window state"));
+                    return;
+                }
+                if (!m_isFocusPlayback && state->displayWasFocused && m_toolSplitterSizes.size() == 2) {
+                    const QList<int> actual = m_contentSplitter->sizes();
+                    const int total = actual.at(0) + actual.at(1);
+                    const int previousTotal = m_toolSplitterSizes.at(0) + m_toolSplitterSizes.at(1);
+                    const int leftMinimum = qMax(m_contentSplitter->widget(0)->minimumWidth(),
+                        m_contentSplitter->widget(0)->minimumSizeHint().width());
+                    const int rightMinimum = qMax(m_toolsPanel->minimumWidth(), m_toolsPanel->minimumSizeHint().width());
+                    const int expectedLeft = qBound(leftMinimum,
+                        qRound(double(total) * m_toolSplitterSizes.at(0) / previousTotal), total - rightMinimum);
+                    if (qAbs(actual.at(0) - expectedLeft) > 4) {
+                        finish(QStringLiteral("tool splitter proportion was not restored within size constraints"));
+                        return;
+                    }
+                }
+                const bool captureDesktop = plan.value(QStringLiteral("capture_desktop")).toBool(true);
+                QString screenshot;
+                int colorSamples = 0;
+                bool nativeControlsHit = false;
+#ifdef Q_OS_WIN
+                if (overlayWait) {
+                    const HWND noticeWindow = reinterpret_cast<HWND>(m_playerWaitNotice->winId());
+                    constexpr LONG_PTR inputTransparent = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+                    if (!m_playerWaitNotice->testAttribute(Qt::WA_TransparentForMouseEvents)
+                        || (GetWindowLongPtrW(noticeWindow, GWL_EXSTYLE) & inputTransparent) != inputTransparent) {
+                        finish(QStringLiteral("wait notice can intercept mouse input"));
+                        return;
+                    }
+                    if (captureDesktop) {
+                        RECT client{};
+                        GetClientRect(noticeWindow, &client);
+                        POINT center{client.right / 2, client.bottom / 2};
+                        if (!ClientToScreen(noticeWindow, &center) || WindowFromPoint(center) == noticeWindow) {
+                            finish(QStringLiteral("desktop mouse hit did not pass through the wait notice"));
+                            return;
+                        }
+                    }
+                }
+                if (m_isFocusPlayback && state->displayExpectedControls) {
+                    const HWND stage = reinterpret_cast<HWND>(m_playerStage->effectiveWinId());
+                    for (QWidget *control : QList<QWidget *>{m_playerOpenButton, m_playButton,
+                                                             m_volumeSlider, m_playbackFullScreenButton}) {
+                        QWidget *panel = m_playerHeader->isAncestorOf(control) ? m_playerHeader : m_playerControls;
+                        const HWND panelWindow = reinterpret_cast<HWND>(panel->winId());
+                        const QPoint center = control->mapTo(m_playerStage, control->rect().center());
+                        const qreal scale = m_playerStage->devicePixelRatioF();
+                        const POINT nativePoint{qRound(center.x() * scale), qRound(center.y() * scale)};
+                        if (ChildWindowFromPointEx(stage, nativePoint, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED
+                                | CWP_SKIPTRANSPARENT) != panelWindow) {
+                            finish(QStringLiteral("native child window covers %1").arg(control->objectName()));
+                            return;
+                        }
+                    }
+                    nativeControlsHit = true;
+                }
+#endif
+                if (captureDesktop) {
+#ifdef Q_OS_WIN
+                    const HWND testWindow = reinterpret_cast<HWND>(winId());
+                    const bool topmostCapture = plan.value(QStringLiteral("visual_topmost")).toBool();
+                    if (!topmostCapture && GetForegroundWindow() != testWindow) {
+                        finish(QStringLiteral("desktop visual check requires the test window in the foreground"));
+                        return;
+                    }
+                    const HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+                    wchar_t desktopName[64]{};
+                    const bool interactiveDesktop = desktop
+                        && GetUserObjectInformationW(desktop, UOI_NAME, desktopName, sizeof(desktopName), nullptr)
+                        && QString::fromWCharArray(desktopName) == QStringLiteral("Default");
+                    if (desktop) CloseDesktop(desktop);
+                    RECT client{};
+                    if (!interactiveDesktop || !GetClientRect(testWindow, &client)
+                        || client.right <= 0 || client.bottom <= 0) {
+                        finish(QStringLiteral("desktop visual check requires a visible interactive desktop"));
+                        return;
+                    }
+                    for (int row = 0; row <= 8; ++row) {
+                        for (int column = 0; column <= 12; ++column) {
+                            POINT point{column * (client.right - 1) / 12, row * (client.bottom - 1) / 8};
+                            if (!ClientToScreen(testWindow, &point)
+                                || GetAncestor(WindowFromPoint(point), GA_ROOT) != testWindow) {
+                                finish(QStringLiteral("desktop visual check found an obscured test window"));
+                                return;
+                            }
+                        }
+                    }
+                    if (state->displayExpectedControls) {
+                        for (QWidget *control : QList<QWidget *>{m_playerOpenButton, m_playButton,
+                                                                 m_volumeSlider, m_playbackFullScreenButton}) {
+                            QWidget *panel = m_playerHeader->isAncestorOf(control) ? m_playerHeader : m_playerControls;
+                            const HWND panelWindow = reinterpret_cast<HWND>(panel->winId());
+                            const QPoint center = control->mapTo(panel, control->rect().center());
+                            const qreal scale = panel->devicePixelRatioF();
+                            POINT nativePoint{qRound(center.x() * scale), qRound(center.y() * scale)};
+                            ClientToScreen(panelWindow, &nativePoint);
+                            const HWND hit = WindowFromPoint(nativePoint);
+                            if (hit != panelWindow && !IsChild(panelWindow, hit)) {
+                                finish(QStringLiteral("native window covers %1").arg(control->objectName()));
+                                return;
+                            }
+                        }
+                    }
+#endif
+                    screenshot = QDir(QFileInfo(reportPath).absolutePath()).filePath(
+                        QStringLiteral("display-%1-%2.png").arg(state->stepIndex).arg(kind));
+                    const QPoint origin = mapToGlobal(QPoint());
+                    const QPixmap pixels = screen()->grabWindow(0, origin.x(), origin.y(), width(), height());
+                    if (pixels.isNull() || !pixels.save(screenshot)) {
+                        finish(QStringLiteral("cannot capture display mode screenshot"));
+                        return;
+                    }
+                    const QImage captured = pixels.toImage();
+                    const QPoint videoOrigin = m_videoWidget->mapTo(this, QPoint());
+                    const double scale = double(captured.width()) / width();
+                    for (int row = 1; row < 8; ++row) {
+                        for (int column = 1; column < 12; ++column) {
+                            const int pixelX = qBound(0, qRound((videoOrigin.x()
+                                + m_videoWidget->width() * column / 12.0) * scale), captured.width() - 1);
+                            const int pixelY = qBound(0, qRound((videoOrigin.y()
+                                + m_videoWidget->height() * row / 8.0) * scale), captured.height() - 1);
+                            const QColor color = captured.pixelColor(pixelX, pixelY);
+                            if (qMax(color.red(), qMax(color.green(), color.blue()))
+                                - qMin(color.red(), qMin(color.green(), color.blue())) > 80) ++colorSamples;
+                        }
+                    }
+                    if (colorSamples < 8) {
+                        finish(QStringLiteral("test-pattern video is blank in display screenshot"));
+                        return;
+                    }
+                }
+                state->stepChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("display-state")},
+                    {QStringLiteral("focus"), m_isFocusPlayback},
+                    {QStringLiteral("fullscreen"), isFullScreen()},
+                    {QStringLiteral("controls_visible"), m_playerControls->isVisible()},
+                    {QStringLiteral("simulated_wait"), overlayWait ? m_playerWaitNotice->text() : QString()},
+                    {QStringLiteral("video_width"), m_videoWidget->width()},
+                    {QStringLiteral("video_height"), m_videoWidget->height()},
+                    {QStringLiteral("native_controls_hit"), nativeControlsHit},
+                    {QStringLiteral("desktop_pixels_verified"), captureDesktop},
+                    {QStringLiteral("desktop_mouse_isolated"), m_isolatingVisualInput},
+                    {QStringLiteral("color_samples"), colorSamples},
+                    {QStringLiteral("native_window"), QString::number(quintptr(m_videoWidget->winId()))},
+                    {QStringLiteral("screenshot"), screenshot}});
+                if (overlayWait) {
+                    setPlayerControlsVisible(true);
+                    if (m_playerWaitNotice->isVisible()) {
+                        finish(QStringLiteral("wait notice duplicated the visible status area"));
+                        return;
+                    }
+                    setPlayerControlsVisible(false);
+                    m_isFrameSeekPending = false;
+                    m_activeSeekUiFrameNumber = 0;
+                    m_isBuildingFrameIndex = false;
+                    m_lastIndexProgress = state->savedIndexProgress;
+                    m_playerSourceIndexFrames = 0;
+                    updatePlayerWaitNotice();
+                    if (m_playerWaitNotice->isVisible() || m_playerWaitClock.isValid()) {
+                        finish(QStringLiteral("wait notice survived the end of a request"));
+                        return;
+                    }
+                }
+                record();
+                return;
+            }
+            if (state->phase == 48) {
+                if (state->holdClock.elapsed() >= 200 && !state->redrawRestored) {
+                    resize(state->redrawSize);
+                    state->redrawRestored = true;
+                }
+                if (state->holdClock.elapsed() < 1000) return;
+                if (m_isFrameSeekPending || identity != state->stepBefore
+                    || !m_playerController->sourceFrameMatches(identity)) {
+                    finish(QStringLiteral("paused redraw invalidated confirmed source identity"));
+                    return;
+                }
+                record();
+                return;
+            }
+            if (state->phase == 45) {
+                if (state->holdClock.elapsed() > 8000) {
+                    finish(QStringLiteral("held key did not continue after first confirmation"));
+                    return;
+                }
+                if (m_queuedSeekUiFrameNumber != 0) {
+                    finish(QStringLiteral("held key queued overlapping seeks"));
+                    return;
+                }
+                if (state->holdIdentities.size() < action.value(QStringLiteral("frames")).toInt(4)
+                    || m_isFrameSeekPending) return;
+                if (action.value(QStringLiteral("index_boundary")).toBool()
+                    && (m_isDKeyPressed || m_isFKeyPressed || m_isFrameStepContinuous
+                        || m_frameStepHoldTimer->isActive())) {
+                    finish(QStringLiteral("held key survived an unindexed boundary"));
+                    return;
+                }
+                if (action.value(QStringLiteral("interrupt")).toString() == QStringLiteral("play")) {
+                    state->phase = 47;
+                    playVideo();
+                } else if (action.value(QStringLiteral("interrupt")).toString() == QStringLiteral("focus")) {
+                    state->phase = 47;
+                    QEvent deactivate(QEvent::WindowDeactivate);
+                    QApplication::sendEvent(this, &deactivate);
+                } else {
+                    heldKey(QEvent::KeyRelease);
+                    state->phase = 46;
+                }
+                state->holdQuietClock.start();
+                return;
+            }
+            if (state->phase == 46 || state->phase == 47) {
+                if (m_isFrameSeekPending) return;
+                if (state->phase == 46 && !m_playerController->sourceFrameMatches(identity)) return;
+                if (state->holdQuietClock.elapsed() < 450) return;
+                const int expectedFrames = action.value(QStringLiteral("release_pending")).toBool()
+                    ? 1 : action.value(QStringLiteral("frames")).toInt(4);
+                if (state->holdIdentities.size() != expectedFrames
+                    || m_frameStepHoldTimer->isActive() || m_isFrameStepContinuous
+                    || m_isDKeyPressed || m_isFKeyPressed || m_queuedSeekUiFrameNumber != 0
+                    || (state->phase == 46 && identity != state->holdIdentities.last().toObject())) {
+                    finish(QStringLiteral("held key continued after release or interruption"));
+                    return;
+                }
+                state->stepChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("hold-confirmations")},
+                    {QStringLiteral("identities"), state->holdIdentities},
+                    {QStringLiteral("elapsed_ms"), state->holdClock.elapsed()}});
+                record();
+                return;
+            }
+            if (state->phase == 41) {
+                if (!m_playerController->sourceFrameMatches(identity) || m_isFrameSeekPending) return;
+                if (identity.value(QStringLiteral("source-ordinal")).toInteger(-1) != state->stepTarget
+                    || (kind != QStringLiteral("seek")
+                        && identity.value(QStringLiteral("file-id")) != state->stepBefore.value(QStringLiteral("file-id")))
+                    || identity.value(QStringLiteral("request-id")) == state->stepBefore.value(QStringLiteral("request-id"))
+                    || m_currentUiFrameNumber != state->stepTarget + 1
+                    || m_playbackState != PlaybackTypes::PausedState || !m_exportFrameButton->isEnabled()
+                    || m_frameStepHoldTimer->isActive() || m_isFrameStepContinuous) {
+                    finish(QStringLiteral("indexed step confirmed wrong identity or control state"));
+                    return;
+                }
+                record();
+                return;
+            }
+            if (state->phase == 42) {
+                if (!exportIdle) return;
+                if (!validatePng(action.value(QStringLiteral("name")).toString())) {
+                    finish(QStringLiteral("stepped PNG identity mismatch"));
+                    return;
+                }
+                record();
+                return;
+            }
+            if (state->phase == 43) {
+                if (kind == QStringLiteral("pixel-points-cancel")) {
+                    if (m_pixelPointDialog || m_pixelPointTicket) {
+                        finish(QStringLiteral("a stale pixel-points request survived media replacement"));
+                        return;
+                    }
+                    if (!exportIdle || m_playbackState != PlaybackTypes::PausedState
+                        || !identity.value(QStringLiteral("valid")).toBool()) {
+                        if (state->holdClock.elapsed() > 12000) {
+                            finish(QStringLiteral("new paused frame did not arrive after pixel-points cancellation"));
+                        }
+                        return;
+                    }
+                }
+                if (!ready || m_isFrameSeekPending) return;
+                if (!m_playerController->sourceFrameMatches(identity)
+                    || identity.value(QStringLiteral("file-id")) == state->stepBefore.value(QStringLiteral("file-id"))
+                    || identity.value(QStringLiteral("source-ordinal")).toInteger(-1) != 0
+                    || m_previousFrameButton->isEnabled() || !m_nextFrameButton->isEnabled()
+                    || !m_exportFrameButton->isEnabled()
+                    || (kind == QStringLiteral("open-replace")
+                        && (m_isFocusPlayback != state->displayExpectedFocus
+                            || isFullScreen() != state->displayExpectedFullScreen
+                            || m_videoWidget->winId() != state->displayVideoWindow))) {
+                    finish(QStringLiteral("replacement did not establish a new exact first frame"));
+                    return;
+                }
+                record();
+                return;
+            }
+            if (state->phase == 44) {
+                if (m_playbackState != PlaybackTypes::PausedState) return;
+                if (m_isFrameSeekPending) return;
+                if (!m_playerController->sourceFrameMatches(identity) || !canUseFrameStepKeys()) {
+                    finish(QStringLiteral("ordinary pause did not restore exact frame stepping"));
+                    return;
+                }
+                record();
+                return;
+            }
+            if (state->phase == 50 || state->phase == 51) {
+                const QString interrupt = action.value(QStringLiteral("interrupt")).toString();
+                const int steps = interrupt == QStringLiteral("focus") ? 0
+                    : action.value(QStringLiteral("frames")).toInt(1);
+                if (state->holdClock.elapsed() > 8000) {
+                    if (steps > 1) heldKey(QEvent::KeyRelease);
+                    finish(QStringLiteral("auto-pause did not confirm the requested number of steps"));
+                    return;
+                }
+                if (state->deferredTimeIndex.isComplete) {
+                    if (m_playbackState != PlaybackTypes::PausedState) return;
+                    if (hasUsableFrameIndex() || !identity.isEmpty() || m_isFrameSeekPending
+                        || m_pendingPausedStep == FrameStepDirection::None || m_exportFrameButton->isEnabled()) {
+                        finish(QStringLiteral("auto-pause did not wait for the deferred time index"));
+                        return;
+                    }
+                    if (interrupt == QStringLiteral("focus")) {
+                        QEvent deactivate(QEvent::WindowDeactivate);
+                        QApplication::sendEvent(this, &deactivate);
+                    } else if (interrupt == QStringLiteral("play")) {
+                        playVideo();
+                        state->phase = 52;
+                    }
+                    if (!interrupt.isEmpty() && m_pendingPausedStep != FrameStepDirection::None) {
+                        finish(QStringLiteral("interruption did not cancel the deferred frame step"));
+                        return;
+                    }
+                    handleIndexSucceeded(std::exchange(state->deferredTimeIndex, FrameIndex{}));
+                    return;
+                }
+                if (m_isFrameSeekPending || state->holdIdentities.size() < steps + 1) return;
+                if (state->phase == 50) {
+                    if (steps > 1) heldKey(QEvent::KeyRelease);
+                    state->phase = 51;
+                    state->holdQuietClock.start();
+                    return;
+                }
+                if (state->holdQuietClock.elapsed() < 450) return;
+                if (m_playbackState != PlaybackTypes::PausedState || !m_playerController->sourceFrameMatches(identity)
+                    || m_pendingPausedStep != FrameStepDirection::None
+                    || state->holdIdentities.size() != steps + 1
+                    || m_frameStepHoldTimer->isActive() || m_isFrameStepContinuous
+                    || m_isDKeyPressed || m_isFKeyPressed || m_queuedSeekUiFrameNumber != 0) {
+                    finish(QStringLiteral("auto-pause did not finish with a confirmed paused step"));
+                    return;
+                }
+                state->stepChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("auto-pause-identities")},
+                    {QStringLiteral("confirmations"), state->holdIdentities}});
+                record();
+                return;
+            }
+            if (state->phase == 52) {
+                if (m_playbackState != PlaybackTypes::PlayingState || state->holdClock.elapsed() < 700) return;
+                if (!identity.isEmpty() || m_isFrameSeekPending || m_pendingPausedStep != FrameStepDirection::None) {
+                    finish(QStringLiteral("playing retained a deferred frame step"));
+                    return;
+                }
+                record();
+                return;
+            }
+            if (state->phase == 56) {
+                const QString interrupt = action.value(QStringLiteral("interrupt")).toString();
+                const QString path = pngDirectory.filePath(action.value(QStringLiteral("name")).toString());
+                if (m_pendingPreviewPng || m_pngDialog || m_isExporting || m_pngEncoding
+                    || m_playerController->isSourceFrameImagePending() || QFileInfo::exists(path)) {
+                    finish(QStringLiteral("interrupted preview PNG request was retained"));
+                    return;
+                }
+                const bool settled = interrupt == QStringLiteral("play")
+                    ? m_playbackState == PlaybackTypes::PlayingState && identity.isEmpty()
+                    : interrupt == QStringLiteral("replace")
+                        ? m_currentVideoPath == QFileInfo(plan.value(QStringLiteral("replacement")).toString()).absoluteFilePath()
+                            && m_playerController->sourceFrameMatches(identity)
+                            && identity.value(QStringLiteral("file-id")) != state->stepBefore.value(QStringLiteral("file-id"))
+                        : m_isTimePreview && !m_isFrameSeekPending && identity.isEmpty();
+                if (state->holdClock.elapsed() > 10000) {
+                    finish(QStringLiteral("preview PNG interruption did not settle"));
+                    return;
+                }
+                if (!settled || state->holdClock.elapsed() < 750) return;
+                state->stepChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("preview-png-discarded")},
+                    {QStringLiteral("interrupt"), interrupt}});
+                record();
+                return;
+            }
+            if (state->phase == 53 || state->phase == 54 || state->phase == 55) {
+                const auto nearTarget = [state](const QJsonObject &frame) {
+                    return frame.value(QStringLiteral("file-id")) == state->stepBefore.value(QStringLiteral("file-id"))
+                        && frame.value(QStringLiteral("source-stream-index"))
+                            == state->stepBefore.value(QStringLiteral("source-stream-index"))
+                        && frame.value(QStringLiteral("media-pts")).isDouble()
+                        && qAbs(frame.value(QStringLiteral("media-pts")).toDouble() * 1000 - state->previewTargetMs) < 90;
+                };
+                if (state->holdClock.elapsed() > 10000) {
+                    finish(QStringLiteral("time preview or requested confirmation did not finish"));
+                    return;
+                }
+                if (state->phase == 53) {
+                    const QJsonObject preview = backend->indexedProperty("videomagic-paused-frame");
+                    if (state->holdClock.elapsed() < 500 || !nearTarget(preview)) return;
+                    const QJsonObject index = backend->indexedProperty("videomagic-source-index");
+                    const qint64 frames = index.value(QStringLiteral("frames")).toInteger(-1);
+                    if (!m_isTimePreview || m_isFrameSeekPending || m_currentUiFrameNumber != 0 || !identity.isEmpty()
+                        || index.value(QStringLiteral("building")).toBool() || frames != state->previewPrefixFrames
+                        || preview.value(QStringLiteral("packet-pos")).toInteger(-1) < 0
+                        || !m_framePositionLabel->text().startsWith(tr("未确认"))
+                        || m_pngDialog || !canRequestPreviewPng()) {
+                        finish(QStringLiteral("time preview built the source index or claimed a frame identity"));
+                        return;
+                    }
+                    state->stepChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("preview-frame")},
+                        {QStringLiteral("submitted"), preview}, {QStringLiteral("source_index_frames"), frames}});
+                } else if (state->phase == 54) {
+                    if (state->holdIdentities.size() < 2 || m_isFrameSeekPending) return;
+                    const QJsonObject base = state->holdIdentities.first().toObject();
+                    const int direction = kind == QStringLiteral("preview-backward") ? -1 : 1;
+                    if (state->holdIdentities.size() != 2 || !nearTarget(base) || m_isTimePreview
+                        || identity != state->holdIdentities.last().toObject()
+                        || identity.value(QStringLiteral("file-id")) != base.value(QStringLiteral("file-id"))
+                        || identity.value(QStringLiteral("source-stream-index")) != base.value(QStringLiteral("source-stream-index"))
+                        || identity.value(QStringLiteral("request-id")) == base.value(QStringLiteral("request-id"))
+                        || m_pendingPausedStep != FrameStepDirection::None || m_pendingPreviewPng || m_pngDialog
+                        || !m_playerController->sourceFrameMatches(identity)
+                        || identity.value(QStringLiteral("source-ordinal")).toInteger(-1)
+                            != base.value(QStringLiteral("source-ordinal")).toInteger(-1) + direction) {
+                        finish(QStringLiteral("step after time preview did not use the newly displayed frame"));
+                        return;
+                    }
+                    if (action.contains(QStringLiteral("first_position_ms"))) {
+                        if (!state->holdQuietClock.isValid()) state->holdQuietClock.start();
+                        if (state->holdQuietClock.elapsed() < 350) return;
+                    }
+                    state->stepChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("preview-step-identities")},
+                        {QStringLiteral("confirmations"), state->holdIdentities}});
+                } else {
+                    if (!m_pngDialog) return;
+                    if (m_isTimePreview || m_isFrameSeekPending || !nearTarget(identity)
+                        || state->holdIdentities.size() != 1 || identity != state->holdIdentities.first().toObject()
+                        || m_pendingPausedStep != FrameStepDirection::None || m_pendingPreviewPng
+                        || !m_playerController->sourceFrameMatches(identity) || m_pngExpected != identity) {
+                        finish(QStringLiteral("preview save dialog opened without the newly confirmed frame"));
+                        return;
+                    }
+                    const QString path = pngDirectory.filePath(action.value(QStringLiteral("name")).toString());
+                    auto *filename = m_pngDialog->findChild<QLineEdit *>(QStringLiteral("fileNameEdit"));
+                    if (!filename) {
+                        finish(QStringLiteral("preview PNG dialog has no filename editor"));
+                        return;
+                    }
+                    m_pngDialog->setDirectory(pngDirectory.absolutePath());
+                    filename->setText(QFileInfo(path).fileName());
+                    if (m_pngDialog->selectedFiles().value(0) != path) {
+                        finish(QStringLiteral("preview PNG dialog did not select the verification path"));
+                        return;
+                    }
+                    state->identities.append(identity);
+                    static_cast<QDialog *>(m_pngDialog)->accept();
+                    state->phase = 42;
+                    return;
+                }
+                record();
+                return;
+            }
+            if (kind == QStringLiteral("seek-before-index")) {
+                if (state->phase == 40) {
+                    state->deferredTimeIndex = std::exchange(m_frameIndex, FrameIndex{});
+                    m_isBuildingFrameIndex = true;
+                    stopVideo();
+                    state->phase = 60;
+                    return;
+                }
+                if (state->phase == 60) {
+                    if (m_playbackState != PlaybackTypes::StoppedState || m_position != 0
+                        || backend->m_activeSeekRequestId || !m_progressSlider->isEnabled()) return;
+                    m_progressSlider->setSliderDown(true);
+                    m_progressSlider->setValue(sliderFromPosition(action.value(QStringLiteral("position_ms")).toInteger()));
+                    state->previewTargetMs = positionFromSlider(m_progressSlider->value());
+                    m_progressSlider->setSliderDown(false);
+                    state->holdClock.start();
+                    state->phase = 61;
+                    return;
+                }
+                if (state->holdClock.elapsed() < 800 || backend->m_activeSeekRequestId) return;
+                const auto frame = backend->indexedProperty("videomagic-paused-frame");
+                const double pts = frame.value(QStringLiteral("media-pts")).toDouble(-1) * 1000;
+                const auto sliderMs = positionFromSlider(m_progressSlider->value());
+                state->stepChecks.append(QJsonObject{{QStringLiteral("target_ms"), state->previewTargetMs},
+                    {QStringLiteral("picture_ms"), pts}, {QStringLiteral("slider_ms"), sliderMs},
+                    {QStringLiteral("position_ms"), m_position}});
+                if (qAbs(pts - state->previewTargetMs) > 100 || qAbs(pts - m_position) > 100
+                    || qAbs(pts - sliderMs) > 100 || m_playbackState != PlaybackTypes::PausedState
+                    || !m_isTimePreview || m_isFrameSeekPending || !identity.isEmpty()) {
+                    finish(QStringLiteral("pre-index preview and slider disagree"));
+                    return;
+                }
+                handleIndexSucceeded(std::exchange(state->deferredTimeIndex, FrameIndex{}));
+                record();
+                return;
+            }
+            if (kind == QStringLiteral("time-preview") || kind == QStringLiteral("preview-forward")
+                || kind == QStringLiteral("preview-backward")
+                || kind == QStringLiteral("preview-png")) {
+                if (m_isFrameSeekPending || m_playbackState != PlaybackTypes::PausedState) return;
+                if (!backend || !m_progressSlider->isEnabled()) {
+                    finish(QStringLiteral("time preview requires an enabled progress slider"));
+                    return;
+                }
+                activateWindow();
+                if (QApplication::activeWindow() != this) return;
+                state->stepBefore = backend->indexedProperty("videomagic-paused-frame");
+                if (state->stepBefore.isEmpty()) return;
+                state->previewPrefixFrames = backend->indexedProperty("videomagic-source-index")
+                    .value(QStringLiteral("frames")).toInteger(-1);
+                state->holdIdentities = {};
+                state->holdQuietClock.invalidate();
+                const auto releaseSlider = [this](qint64 positionMs) {
+                    m_progressSlider->setSliderDown(true);
+                    m_progressSlider->setValue(sliderFromPosition(positionMs));
+                    const qint64 targetMs = positionFromSlider(m_progressSlider->value());
+                    m_progressSlider->setSliderDown(false);
+                    return targetMs;
+                };
+                quint64 firstRequest = 0;
+                qint64 firstTargetMs = 0;
+                const QString firstAction = action.value(QStringLiteral("first_action")).toString();
+                if (action.contains(QStringLiteral("first_position_ms"))) {
+                    firstTargetMs = releaseSlider(action.value(QStringLiteral("first_position_ms")).toInteger());
+                    firstRequest = backend->m_activeSeekRequestId;
+                    if (firstRequest == 0 || backend->m_pendingSeek) {
+                        finish(QStringLiteral("first time seek was not independently in flight"));
+                        return;
+                    }
+                    if (firstAction == QStringLiteral("png")) {
+                        m_exportFrameButton->click();
+                        if (!m_pendingPreviewPng || m_pngDialog || m_isFrameSeekPending) {
+                            finish(QStringLiteral("first preview PNG was not queued before supersession"));
+                            return;
+                        }
+                    } else if (firstAction == QStringLiteral("forward")) {
+                        key(Qt::Key_F);
+                        if (m_pendingPausedStep != FrameStepDirection::Forward || m_isFrameSeekPending) {
+                            finish(QStringLiteral("first preview step was not queued before supersession"));
+                            return;
+                        }
+                    }
+                }
+                state->previewTargetMs = releaseSlider(action.value(QStringLiteral("position_ms")).toInteger());
+                if (!m_isTimePreview || m_isFrameSeekPending || m_pendingPreviewPng || m_pngDialog
+                    || m_pendingPausedStep != FrameStepDirection::None || !m_playerController->confirmedSourceFrame().isEmpty()) {
+                    finish(QStringLiteral("slider release did not enter unconfirmed time preview"));
+                    return;
+                }
+                if (firstRequest != 0) {
+                    if (qAbs(firstTargetMs - state->previewTargetMs) <= 200
+                        || backend->m_activeSeekRequestId != firstRequest
+                        || backend->m_pendingSeek.value_or(-1) != state->previewTargetMs * 1000) {
+                        finish(QStringLiteral("second time seek was not queued behind the first"));
+                        return;
+                    }
+                    state->stepChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("overlapping-time-seeks")},
+                        {QStringLiteral("first_target_ms"), firstTargetMs},
+                        {QStringLiteral("last_target_ms"), state->previewTargetMs},
+                        {QStringLiteral("canceled_first_action"), firstAction}});
+                }
+                state->holdClock.start();
+                if (kind == QStringLiteral("preview-forward") || kind == QStringLiteral("preview-backward")) {
+                    state->phase = 54;
+                    key(kind == QStringLiteral("preview-backward") ? Qt::Key_D : Qt::Key_F);
+                } else if (kind == QStringLiteral("preview-png")) {
+                    state->phase = 55;
+                    m_exportFrameButton->click();
+                    if (!m_pendingPreviewPng || m_pngDialog) {
+                        finish(QStringLiteral("preview PNG was not deferred until source confirmation"));
+                        return;
+                    }
+                    const QString interrupt = action.value(QStringLiteral("interrupt")).toString();
+                    if (interrupt == QStringLiteral("play")) {
+                        state->phase = 56;
+                        playVideo();
+                    } else if (interrupt == QStringLiteral("replace")) {
+                        state->phase = 56;
+                        if (!loadVideoFile(plan.value(QStringLiteral("replacement")).toString())) {
+                            finish(QStringLiteral("media replacement during preview was rejected"));
+                        }
+                    } else if (interrupt == QStringLiteral("focus")) {
+                        state->phase = 56;
+                        QEvent deactivate(QEvent::WindowDeactivate);
+                        QApplication::sendEvent(this, &deactivate);
+                    }
+                } else {
+                    state->phase = 53;
+                }
+                return;
+            }
+            if (kind == QStringLiteral("auto-forward") || kind == QStringLiteral("auto-backward")) {
+                activateWindow();
+                m_stopButton->setFocus();
+                if (QApplication::activeWindow() != this) return;
+                if (action.value(QStringLiteral("stopped")).toBool()) stopVideo();
+                else if (m_playbackState != PlaybackTypes::PlayingState || m_position < 200) return;
+                if (action.value(QStringLiteral("wait_index")).toBool()) {
+                    state->deferredTimeIndex = std::exchange(m_frameIndex, FrameIndex{});
+                    m_isBuildingFrameIndex = true;
+                    updateFrameDisplays();
+                }
+                state->holdIdentities = {};
+                state->holdKey = kind == QStringLiteral("auto-backward") ? Qt::Key_D : Qt::Key_F;
+                state->holdClock.start();
+                state->phase = 50;
+                if (action.value(QStringLiteral("button")).toBool()) {
+                    (state->holdKey == Qt::Key_D ? m_previousFrameButton : m_nextFrameButton)->click();
+                } else if (action.value(QStringLiteral("frames")).toInt(1) > 1) {
+                    heldKey(QEvent::KeyPress);
+                } else {
+                    key(state->holdKey);
+                    if (action.value(QStringLiteral("rapid")).toBool()) {
+                        key(state->holdKey);
+                        key(state->holdKey == Qt::Key_D ? Qt::Key_F : Qt::Key_D);
+                        key(state->holdKey, true);
+                    }
+                }
+                return;
+            }
+            if (kind == QStringLiteral("focus-on") || kind == QStringLiteral("focus-off")
+                || kind == QStringLiteral("fullscreen-on") || kind == QStringLiteral("fullscreen-off")
+                || kind == QStringLiteral("display-escape") || kind == QStringLiteral("focus-compact")
+                || kind == QStringLiteral("display-maximize") || overlayAction) {
+                if (m_isFrameSeekPending) return;
+                const bool playing = action.value(QStringLiteral("playing")).toBool();
+                if (playing ? m_playbackState != PlaybackTypes::PlayingState
+                            : !m_playerController->sourceFrameMatches(identity)) return;
+                activateWindow();
+                m_stopButton->setFocus();
+                if (QApplication::activeWindow() != this) return;
+                state->stepBefore = identity;
+                state->displayVideoWindow = m_videoWidget->winId();
+                state->displayVideoSize = m_videoWidget->size();
+                state->displayVideoRect = QRect(m_videoWidget->mapTo(this, QPoint()), m_videoWidget->size());
+                state->displayWasFocused = m_isFocusPlayback;
+                state->displayPlaying = playing;
+                state->displayPosition = m_position;
+                state->displayExpectedFocus = m_isFocusPlayback;
+                state->displayExpectedFullScreen = isFullScreen();
+                state->displayExpectedControls = kind != QStringLiteral("overlay-hide") && !overlayIdle && !overlayWait;
+                if (overlayAction && !m_isFocusPlayback) {
+                    finish(QStringLiteral("overlay test requires focus playback"));
+                    return;
+                }
+                if (overlayWait) {
+                    if (m_playerControlsVisible || m_isBuildingFrameIndex) {
+                        finish(QStringLiteral("wait notice test requires hidden controls and a ready index"));
+                        return;
+                    }
+                    state->savedIndexProgress = m_lastIndexProgress;
+                    const QString mode = action.value(QStringLiteral("wait_kind")).toString();
+                    m_isBuildingFrameIndex = mode == QStringLiteral("time-index");
+                    m_isFrameSeekPending = !m_isBuildingFrameIndex;
+                    m_activeSeekUiFrameNumber = mode == QStringLiteral("seek") ? 120 : 0;
+                    m_playerSourceIndexFrames = m_isFrameSeekPending ? 48 : 0;
+                    m_lastIndexProgress = m_isBuildingFrameIndex ? 100 : m_lastIndexProgress;
+                    state->expectedWaitText = m_isBuildingFrameIndex ? tr("正在建立时间索引 · 已解析 100 帧")
+                        : (m_activeSeekUiFrameNumber > 0 ? tr("正在定位第 120 帧 · 播放器已索引 48 帧")
+                                                        : tr("正在确认暂停画面 · 播放器已索引 48 帧"));
+                    updatePlayerWaitNotice();
+                    if (m_playerWaitNotice->isVisible()) {
+                        finish(QStringLiteral("wait notice flashed before the display delay"));
+                        return;
+                    }
+                } else if (overlayToggle) {
+                    if (m_playerControls->isVisible() == state->displayExpectedControls) {
+                        finish(QStringLiteral("Tab test did not start with the opposite controls state"));
+                        return;
+                    }
+                    key(Qt::Key_Tab);
+                    if (action.value(QStringLiteral("repeat_state")).toBool()) {
+                        handlePlaybackStateChanged(m_playbackState);
+                    }
+                    if (m_playerControlsVisible != state->displayExpectedControls) {
+                        finish(QStringLiteral("Tab did not change controls at dispatch: focus=%1 active=%2")
+                            .arg(QApplication::focusWidget() ? QApplication::focusWidget()->objectName() : QString())
+                            .arg(QApplication::activeWindow() == this));
+                        return;
+                    }
+                } else if (overlayIdle || overlayDrag) {
+                    if (!m_playerControlsVisible) {
+                        finish(QStringLiteral("idle overlay test requires visible controls at the start"));
+                        return;
+                    }
+                    if (overlayDrag) m_volumeSlider->setSliderDown(true);
+                } else if (overlayMouse || overlayCursor) {
+                    if (m_playerControls->isVisible()) {
+                        finish(QStringLiteral("mouse wake test requires hidden controls"));
+                        return;
+                    }
+                    const QPoint center = m_videoWidget->rect().center();
+                    if (overlayCursor) {
+                        trackPlayerCursor(m_playerStage->mapToGlobal(QPoint(-1, -1)));
+                        if (m_playerControls->isVisible()) {
+                            finish(QStringLiteral("cursor outside video woke the controls"));
+                            return;
+                        }
+                        trackPlayerCursor(m_videoWidget->mapToGlobal(center));
+                    } else {
+                        QMouseEvent move(QEvent::MouseMove, center, m_videoWidget->mapToGlobal(center),
+                            Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                        QApplication::sendEvent(m_videoWidget, &move);
+                    }
+                } else if (overlayEdit) {
+                    m_frameNumberEdit->setFocus();
+                    key(Qt::Key_Tab);
+                    if (m_frameNumberEdit->hasFocus()) {
+                        finish(QStringLiteral("Tab did not navigate from the frame editor"));
+                        return;
+                    }
+                } else if (kind == QStringLiteral("focus-on") || kind == QStringLiteral("focus-off")) {
+                    state->displayExpectedFocus = kind == QStringLiteral("focus-on");
+                    m_focusPlaybackButton->click();
+                    if (kind == QStringLiteral("focus-off")) state->displayExpectedFullScreen = false;
+                } else if (kind == QStringLiteral("fullscreen-on")) {
+                    state->displayExpectedFocus = true;
+                    state->displayExpectedFullScreen = true;
+                    m_playbackFullScreenButton->click();
+                } else if (kind == QStringLiteral("fullscreen-off")) {
+                    state->displayExpectedFocus = m_focusBeforeFullScreen;
+                    state->displayExpectedFullScreen = false;
+                    if (action.value(QStringLiteral("button")).toBool()) m_playbackFullScreenButton->click();
+                    else key(Qt::Key_F11);
+                } else if (kind == QStringLiteral("display-escape")) {
+                    state->displayExpectedFocus = isFullScreen() ? m_focusBeforeFullScreen : false;
+                    state->displayExpectedFullScreen = false;
+                    key(Qt::Key_Escape);
+                } else if (kind == QStringLiteral("display-maximize")) {
+                    showMaximized();
+                } else {
+                    resize(920, 600);
+                }
+#ifdef Q_OS_WIN
+                if (!overlayAction && plan.value(QStringLiteral("capture_desktop")).toBool(true)
+                    && plan.value(QStringLiteral("visual_topmost")).toBool()
+                    && !SetWindowPos(reinterpret_cast<HWND>(winId()), HWND_TOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
+                    finish(QStringLiteral("cannot make the visual test window visible without activation"));
+                    return;
+                }
+#endif
+                state->holdClock.start();
+                state->phase = 49;
+                return;
+            }
+            if (kind == QStringLiteral("open-cancel") || kind == QStringLiteral("open-replace")) {
+                if (m_isFrameSeekPending || !m_playerController->sourceFrameMatches(identity)) return;
+                const bool replacing = kind == QStringLiteral("open-replace");
+                const QString originalPath = m_currentVideoPath;
+                const QString replacement = QFileInfo(plan.value(QStringLiteral("replacement")).toString()).absoluteFilePath();
+                const quint64 generation = m_mediaGeneration;
+                state->stepBefore = identity;
+                state->displayVideoWindow = m_videoWidget->winId();
+                state->displayExpectedFocus = m_isFocusPlayback;
+                state->displayExpectedFullScreen = isFullScreen();
+                if (!m_isFocusPlayback || m_playerControls->isVisible() != replacing) {
+                    finish(QStringLiteral("open test requires a visible button or a hidden Ctrl+O entry"));
+                    return;
+                }
+                activateWindow();
+                if (QApplication::activeWindow() != this) return;
+                bool dialogProtected = false;
+                QTimer respond;
+                respond.setSingleShot(true);
+                connect(&respond, &QTimer::timeout, this, [&, this] {
+                    auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+                    if (!dialog || dialog->objectName() != QStringLiteral("openVideoDialog")) return;
+                    QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+                    QKeyEvent step(QEvent::KeyPress, Qt::Key_F, Qt::NoModifier);
+                    QApplication::sendEvent(dialog, &step);
+                    dialogProtected = m_isChoosingVideo && m_mediaGeneration == generation
+                        && m_playerController->sourceFrameMatches(identity)
+                        && m_pendingPausedStep == FrameStepDirection::None;
+                    if (replacing) {
+                        dialog->selectFile(replacement);
+                        static_cast<QDialog *>(dialog)->accept();
+                    } else {
+                        QApplication::sendEvent(dialog, &escape);
+                    }
+                    if (dialog->isVisible()) dialog->reject();
+                });
+                respond.start(0);
+                if (replacing) m_playerOpenButton->click();
+                else key(Qt::Key_O, false, Qt::ControlModifier);
+                if (!dialogProtected || m_isChoosingVideo || m_isFocusPlayback != state->displayExpectedFocus
+                    || isFullScreen() != state->displayExpectedFullScreen
+                    || m_videoWidget->winId() != state->displayVideoWindow
+                    || (replacing ? m_currentVideoPath != replacement || m_mediaGeneration == generation
+                        : m_currentVideoPath != originalPath || m_mediaGeneration != generation
+                            || !m_playerController->sourceFrameMatches(identity))) {
+                    finish(QStringLiteral("open dialog did not preserve the expected media or display state"));
+                    return;
+                }
+                if (replacing) state->phase = 43;
+                else record();
+                return;
+            }
+            if (kind == QStringLiteral("drop-replace")) {
+                const QString path = plan.value(QStringLiteral("replacement")).toString();
+                const auto generation = m_mediaGeneration;
+                const auto simulate = [](QWidget *target, const QList<QUrl> &urls) {
+                    QMimeData mime;
+                    mime.setUrls(urls);
+                    const QPoint point = target->rect().center();
+                    const auto actions = Qt::CopyAction | Qt::MoveAction;
+                    QDragEnterEvent enter(point, actions, &mime, Qt::LeftButton, Qt::NoModifier);
+                    QApplication::sendEvent(target, &enter);
+                    if (!enter.isAccepted()) return false;
+                    QDropEvent drop(point, actions, &mime, Qt::LeftButton, Qt::NoModifier);
+                    QApplication::sendEvent(target, &drop);
+                    return drop.isAccepted() && drop.dropAction() == Qt::CopyAction;
+                };
+                const QUrl url = QUrl::fromLocalFile(path);
+                if (simulate(this, {url, url}) || simulate(this, {QUrl("https://example.invalid/test.mp4")})
+                    || simulate(m_videoWidget, {QUrl::fromLocalFile(path + ".txt")})
+                    || simulate(this, {QUrl::fromLocalFile(path + ".missing.mp4")})
+                    || generation != m_mediaGeneration || !m_playerController->sourceFrameMatches(identity)) {
+                    finish(QStringLiteral("invalid drop replaced media or changed frame"));
+                    return;
+                }
+                state->stepBefore = identity;
+                if (!simulate(action.value(QStringLiteral("window")).toBool() ? this : m_videoWidget, {url})
+                    || m_currentVideoPath != QFileInfo(path).absoluteFilePath() || m_mediaGeneration != generation + 1) {
+                    finish(QStringLiteral("video drop did not load exactly once"));
+                    return;
+                }
+                state->phase = 43;
+                return;
+            }
+            if (kind == QStringLiteral("replace")) {
+                state->stepBefore = identity;
+                if (!loadVideoFile(plan.value(QStringLiteral("replacement")).toString())) {
+                    finish(QStringLiteral("step plan cannot replace media"));
+                    return;
+                }
+                state->phase = 43;
+                return;
+            }
+            const bool checkPixelPoints = kind == QStringLiteral("pixel-points");
+            const bool rejectPixelGrid = kind == QStringLiteral("pixel-points-reject");
+            const bool cancelPixelPoints = kind == QStringLiteral("pixel-points-cancel");
+            if (checkPixelPoints || rejectPixelGrid || cancelPixelPoints) {
+                if (state->phase == 57 || state->phase == 58) {
+                    if (!exportIdle) return;
+                    if (cancelPixelPoints) {
+                        if (m_pixelPointDialog || m_pixelPointTicket) {
+                            finish(QStringLiteral("a stale pixel-points dialog opened after a seek"));
+                            return;
+                        }
+                        if (m_isFrameSeekPending || !m_playerController->sourceFrameMatches(identity)) return;
+                        if (m_currentUiFrameNumber != state->stepTarget || identity == state->stepBefore) {
+                            finish(QStringLiteral("pixel-points cancellation did not confirm the new frame"));
+                            return;
+                        }
+                        record();
+                        return;
+                    }
+                    auto *dialog = m_pixelPointDialog;
+                    if (!dialog || QApplication::activeModalWidget() != dialog
+                        || identity != state->stepBefore || !m_playerController->sourceFrameMatches(identity)
+                        || m_videoWidget->winId() != state->displayVideoWindow
+                        || isFullScreen() != state->displayExpectedFullScreen) {
+                        finish(QStringLiteral("pixel-points did not open the original frame: ") + m_statusLabel->text());
+                        return;
+                    }
+                    const bool canvasFullScreen = action.value(QStringLiteral("canvas_fullscreen")).toBool();
+                    if (canvasFullScreen && state->phase == 57) {
+                        auto *fullScreenButton = dialog->findChild<QToolButton *>(QStringLiteral("pixelPointFullScreen"));
+                        if (!fullScreenButton) {
+                            finish(QStringLiteral("pixel-points fullscreen button is missing"));
+                            return;
+                        }
+                        state->phase = 58;
+                        fullScreenButton->click();
+                        return;
+                    }
+                    if (canvasFullScreen && (!dialog->isFullScreen() || !dialog->screen()
+                        || dialog->size() != dialog->screen()->geometry().size())) {
+                        finish(QStringLiteral("pixel-points dialog did not fill the display"));
+                        return;
+                    }
+                    auto *view = dialog->findChild<QGraphicsView *>(QStringLiteral("pixelPointView"));
+                    auto *output = dialog->findChild<QPlainTextEdit *>(QStringLiteral("pixelPointOutput"));
+                    const QSize expectedSize(action.value(QStringLiteral("width")).toInt(),
+                        action.value(QStringLiteral("height")).toInt());
+                    if (!view || !output || expectedSize.isEmpty()
+                        || view->sceneRect().size().toSize() != expectedSize) {
+                        finish(QStringLiteral("pixel-points canvas was not the expected source size"));
+                        return;
+                    }
+                    const QSize half = expectedSize / 2;
+                    const QPointF samples[] = {{0.5, 0.5}, {half.width() + 0.5, half.height() + 0.5}};
+                    for (const QPointF &point : samples) {
+                        const QPointF position = view->viewportTransform().map(point);
+                        const QPointF global = view->viewport()->mapToGlobal(position);
+                        QMouseEvent click(QEvent::MouseButtonPress, position, global,
+                            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                        QApplication::sendEvent(view->viewport(), &click);
+                    }
+                    const QString expected = QStringLiteral("[\"0,0\",\"%1,%2\"]").arg(half.width()).arg(half.height());
+                    if (output->toPlainText() != expected) {
+                        finish(QStringLiteral("pixel-points returned incorrect source coordinates"));
+                        return;
+                    }
+                    const QString screenshot = action.value(QStringLiteral("screenshot")).toString();
+                    if (!screenshot.isEmpty() && !dialog->grab().save(screenshot)) {
+                        finish(QStringLiteral("could not capture pixel-points dialog"));
+                        return;
+                    }
+                    state->stepChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("pixel-points-result")},
+                        {QStringLiteral("width"), expectedSize.width()}, {QStringLiteral("height"), expectedSize.height()},
+                        {QStringLiteral("coordinates"), QJsonDocument::fromJson(expected.toUtf8()).array()},
+                        {QStringLiteral("canvas_fullscreen"), dialog->isFullScreen()},
+                        {QStringLiteral("player_fullscreen"), isFullScreen()},
+                        {QStringLiteral("screenshot"), screenshot}});
+                    dialog->reject();
+                    if (m_pixelPointDialog || !m_playerController->sourceFrameMatches(identity)
+                        || isFullScreen() != state->displayExpectedFullScreen) {
+                        finish(QStringLiteral("closing pixel-points changed the paused frame"));
+                        return;
+                    }
+                    record();
+                    return;
+                }
+                if (m_isFrameSeekPending || !m_playerController->sourceFrameMatches(identity)) return;
+                activateWindow();
+                if (QApplication::activeWindow() != this) return;
+                if (!m_pixelPointButton->isEnabled()) {
+                    finish(QStringLiteral("pixel-points button disabled for the confirmed frame"));
+                    return;
+                }
+                state->stepBefore = identity;
+                state->displayVideoWindow = m_videoWidget->winId();
+                state->displayExpectedFullScreen = isFullScreen();
+                m_pixelPointButton->click();
+                if (rejectPixelGrid) {
+                    if (m_pixelPointTicket || m_pixelPointDialog || m_playerController->isSourceFrameImagePending()
+                        || !m_statusLabel->text().startsWith(tr("无法确认源像素网格"))) {
+                        finish(QStringLiteral("pixel-points accepted a transformed pixel grid"));
+                        return;
+                    }
+                    record();
+                    return;
+                }
+                if (!m_pixelPointTicket || !m_playerController->isSourceFrameImagePending()
+                    || m_exportFrameButton->isEnabled()) {
+                    finish(QStringLiteral("pixel-points did not reserve the shared frame capture"));
+                    return;
+                }
+                state->phase = 57;
+                if (cancelPixelPoints) {
+                    if (action.value(QStringLiteral("interrupt")).toString() == QStringLiteral("replace")) {
+                        if (!loadVideoFile(plan.value(QStringLiteral("replacement")).toString())) {
+                            finish(QStringLiteral("cannot replace media during pixel-points capture"));
+                            return;
+                        }
+                        state->holdClock.start();
+                        state->phase = 43;
+                    } else {
+                        state->stepTarget = m_currentUiFrameNumber + 1;
+                        seekToUiFrame(state->stepTarget);
+                        if (!m_isFrameSeekPending) finish(QStringLiteral("cannot seek during pixel-points capture"));
+                    }
+                }
+                return;
+            }
+            if (kind == QStringLiteral("space-modal")) {
+                if (m_playbackState != PlaybackTypes::PlayingState) return;
+                bool protectedPlayback = false;
+                QDialog dialog(this);
+                dialog.installEventFilter(this);
+                QTimer::singleShot(0, &dialog, [this, &dialog, &protectedPlayback]() {
+                    QKeyEvent press(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier);
+                    QKeyEvent release(QEvent::KeyRelease, Qt::Key_Space, Qt::NoModifier);
+                    QApplication::sendEvent(&dialog, &press);
+                    QApplication::sendEvent(&dialog, &release);
+                    protectedPlayback = QApplication::activeModalWidget() == &dialog
+                        && m_playbackState == PlaybackTypes::PlayingState;
+                    dialog.accept();
+                });
+                dialog.exec();
+                if (!protectedPlayback) {
+                    finish(QStringLiteral("space affected playback during modal dialog"));
+                    return;
+                }
+                record();
+                return;
+            }
+            if (kind == QStringLiteral("play") || kind == QStringLiteral("play-waiting")
+                || kind == QStringLiteral("space-play")) {
+                if (kind == QStringLiteral("play-waiting")) {
+                    seekToUiFrame(m_frameIndex.frameTimesUs.size());
+                    if (!m_isFrameSeekPending || !m_playButton->isEnabled()) {
+                        finish(QStringLiteral("ordinary playback blocked by index wait"));
+                        return;
+                    }
+                    m_playButton->click();
+                } else if (kind == QStringLiteral("space-play")) {
+                    activateWindow();
+                    if (QApplication::activeWindow() != this) return;
+                    if (action.value(QStringLiteral("frame_editor_focus")).toBool()) {
+                        m_frameNumberEdit->setFocus();
+                    } else {
+                        m_stopButton->setFocus();
+                    }
+                    key(Qt::Key_Space);
+                    key(Qt::Key_Space, true);
+                } else {
+                    playVideo();
+                }
+                if (!m_playerController->confirmedSourceFrame().isEmpty()
+                    || m_exportFrameButton->isEnabled()
+                    || stepFrameByDirection(FrameStepDirection::Forward)) {
+                    finish(QStringLiteral("playback retained exact step or save identity"));
+                    return;
+                }
+                record();
+                return;
+            }
+            if (kind == QStringLiteral("pause") || kind == QStringLiteral("space-pause")) {
+                if (m_playbackState != PlaybackTypes::PlayingState) return;
+                if (kind == QStringLiteral("space-pause")) {
+                    activateWindow();
+                    if (QApplication::activeWindow() != this) return;
+                    if (action.value(QStringLiteral("frame_editor_focus")).toBool()) {
+                        m_frameNumberEdit->setFocus();
+                    } else {
+                        m_stopButton->setFocus();
+                    }
+                    key(Qt::Key_Space);
+                    key(Qt::Key_Space, true);
+                } else {
+                    pauseVideo();
+                }
+                state->phase = 44;
+                return;
+            }
+            if (kind == QStringLiteral("save")) {
+                state->identities.append(identity);
+                if (!startIndexedPng(pngDirectory.filePath(action.value(QStringLiteral("name")).toString()),
+                                     identity, false)) {
+                    finish(QStringLiteral("cannot save stepped frame"));
+                    return;
+                }
+                state->phase = 42;
+                return;
+            }
+            if (kind != QStringLiteral("seek") && !m_playerController->sourceFrameMatches(identity)) {
+                finish(QStringLiteral("step action lacks confirmed starting identity"));
+                return;
+            }
+            activateWindow();
+            if (action.value(QStringLiteral("frame_editor_focus")).toBool()) {
+                m_frameNumberEdit->setFocus();
+            } else {
+                m_stopButton->setFocus();
+            }
+            if (QApplication::activeWindow() != this) return;
+            if (kind == QStringLiteral("space-input")) {
+                const QString originalText = m_transcodeOutputEdit->text();
+                const PlaybackTypes::PlaybackState originalState = m_playbackState;
+                m_transcodeOutputEdit->setReadOnly(false);
+                m_transcodeOutputEdit->setText(QStringLiteral("ab"));
+                m_transcodeOutputEdit->setCursorPosition(1);
+                m_transcodeOutputEdit->setFocus();
+                QKeyEvent press(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "));
+                QKeyEvent release(QEvent::KeyRelease, Qt::Key_Space, Qt::NoModifier);
+                QApplication::sendEvent(m_transcodeOutputEdit, &press);
+                QApplication::sendEvent(m_transcodeOutputEdit, &release);
+                const bool accepted = m_transcodeOutputEdit->text() == QStringLiteral("a b")
+                    && m_playbackState == originalState
+                    && m_playerController->confirmedSourceFrame() == identity;
+                m_transcodeOutputEdit->setText(originalText);
+                m_transcodeOutputEdit->setReadOnly(true);
+                m_stopButton->setFocus();
+                if (!accepted) {
+                    finish(QStringLiteral("space consumed editable input or toggled playback"));
+                    return;
+                }
+                record();
+                return;
+            }
+            if (kind == QStringLiteral("redraw")) {
+                state->stepBefore = identity;
+                state->redrawSize = size();
+                state->redrawRestored = false;
+                state->holdClock.start();
+                state->phase = 48;
+                resize(state->redrawSize + QSize(2, 2));
+                return;
+            }
+            if (kind == QStringLiteral("hold-forward") || kind == QStringLiteral("hold-backward")) {
+                state->stepBefore = identity;
+                state->holdKey = kind == QStringLiteral("hold-backward") ? Qt::Key_D : Qt::Key_F;
+                state->holdIdentities = {};
+                state->holdClock.start();
+                state->phase = 45;
+                heldKey(QEvent::KeyPress);
+                if (!m_isFrameSeekPending || !m_frameStepHoldTimer->isActive()
+                    || m_isFrameStepContinuous || m_queuedSeekUiFrameNumber != 0) {
+                    finish(QStringLiteral("held key did not immediately submit a single step"));
+                    return;
+                }
+                if (action.value(QStringLiteral("release_pending")).toBool()) {
+                    heldKey(QEvent::KeyRelease);
+                    state->holdQuietClock.start();
+                    state->phase = 46;
+                }
+                return;
+            }
+            if (kind == QStringLiteral("reject-back") || kind == QStringLiteral("reject-forward")) {
+                const bool backward = kind == QStringLiteral("reject-back");
+                QPushButton *button = backward ? m_previousFrameButton : m_nextFrameButton;
+                if (button->isEnabled() || stepFrameByDirection(backward
+                        ? FrameStepDirection::Backward : FrameStepDirection::Forward)) {
+                    finish(QStringLiteral("boundary step was accepted"));
+                    return;
+                }
+                button->click();
+                key(backward ? Qt::Key_D : Qt::Key_F);
+                if (m_isFrameSeekPending || m_playerController->confirmedSourceFrame() != identity
+                    || m_frameStepHoldTimer->isActive()) {
+                    finish(QStringLiteral("boundary key changed confirmed frame"));
+                    return;
+                }
+                record();
+                return;
+            }
+            state->stepBefore = identity;
+            const qint64 ordinal = identity.value(QStringLiteral("source-ordinal")).toInteger(-1);
+            const qint64 savedPosition = m_position;
+            m_position = 0;
+            if (kind == QStringLiteral("seek")) {
+                const qint64 uiFrame = action.value(QStringLiteral("ui_frame")).toInteger(-1) == -1
+                    ? m_frameIndex.frameTimesUs.size()
+                    : action.value(QStringLiteral("ui_frame")).toInteger();
+                state->stepTarget = uiFrame - 1;
+                m_frameNumberEdit->setText(QString::number(uiFrame));
+                m_seekFrameButton->click();
+            } else if (kind == QStringLiteral("next-button") || kind == QStringLiteral("previous-button")) {
+                const bool backward = kind == QStringLiteral("previous-button");
+                state->stepTarget = ordinal + (backward ? -1 : 1);
+                (backward ? m_previousFrameButton : m_nextFrameButton)->click();
+            } else if (kind == QStringLiteral("key-forward") || kind == QStringLiteral("key-backward")) {
+                const bool backward = kind == QStringLiteral("key-backward");
+                state->stepTarget = ordinal + (backward ? -1 : 1);
+                key(backward ? Qt::Key_D : Qt::Key_F);
+            } else if (kind == QStringLiteral("seek-deactivate")) {
+                state->stepTarget = action.value(QStringLiteral("ui_frame")).toInteger(50) - 1;
+                m_frameNumberEdit->setText(QString::number(state->stepTarget + 1));
+                m_seekFrameButton->click();
+                QEvent deactivate(QEvent::WindowDeactivate);
+                QApplication::sendEvent(this, &deactivate);
+            } else {
+                finish(QStringLiteral("unknown indexed step action"));
+                return;
+            }
+            m_position = savedPosition;
+            if (!m_isFrameSeekPending || m_activeSeekUiFrameNumber != state->stepTarget + 1
+                || m_currentUiFrameNumber != 0 || m_previousFrameButton->isEnabled()
+                || m_nextFrameButton->isEnabled() || m_exportFrameButton->isEnabled()
+                || stepFrameByDirection(FrameStepDirection::Forward)) {
+                finish(QStringLiteral("step submitted without gating pending identity"));
+                return;
+            }
+            m_nextFrameButton->click();
+            m_previousFrameButton->click();
+            key(Qt::Key_F, true);
+            key(Qt::Key_D);
+            if (!m_isFrameSeekPending || m_activeSeekUiFrameNumber != state->stepTarget + 1
+                || m_queuedSeekUiFrameNumber != 0 || m_frameStepHoldTimer->isActive()) {
+                finish(QStringLiteral("busy repeated input changed pending target"));
+                return;
+            }
+            state->phase = 41;
+            return;
+        }
+        const auto openDialog = [this, state, finish]() {
+            if (!m_exportFrameButton->isEnabled()) {
+                finish(QStringLiteral("dialog export control is disabled"));
+                return false;
+            }
+            m_exportFrameButton->click();
+            if (!m_pngDialog || !m_pngDialog->testOption(QFileDialog::DontUseNativeDialog)
+                || m_pngDialog->defaultSuffix() != QStringLiteral("png")
+                || m_pngDialog->acceptMode() != QFileDialog::AcceptSave
+                || m_exportFrameButton->isEnabled()) {
+                finish(QStringLiteral("Qt PNG save dialog was not configured or gated"));
+                return false;
+            }
+            state->dialogChecks.append(QStringLiteral("opened"));
+            return true;
+        };
+        const auto selectDialogPath = [this, finish](const QString &path) {
+            auto *nameEdit = m_pngDialog
+                ? m_pngDialog->findChild<QLineEdit *>(QStringLiteral("fileNameEdit")) : nullptr;
+            if (!nameEdit) {
+                finish(QStringLiteral("Qt save dialog filename editor missing"));
+                return false;
+            }
+            nameEdit->setFocus();
+            nameEdit->selectAll();
+            nameEdit->insert(path);
+            const QString expectedPath = QFileInfo(path).suffix().isEmpty()
+                ? path + QStringLiteral(".png") : path;
+            const QStringList selected = m_pngDialog->selectedFiles();
+            if (selected.size() != 1 || QDir::cleanPath(selected.first()).compare(
+                    QDir::cleanPath(expectedPath), Qt::CaseInsensitive) != 0) {
+                finish(QStringLiteral("Qt filename editor did not select expected PNG path"));
+                return false;
+            }
+            return true;
+        };
+        if (dialogMode && state->phase >= 20) {
+            if (state->phase == 20) {
+                if (!m_pngDialog || !m_pngDialog->isVisible()
+                    || !m_playerController->sourceFrameMatches(identity)) {
+                    finish(QStringLiteral("opening save dialog invalidated confirmed frame"));
+                    return;
+                }
+                auto *buttons = m_pngDialog->findChild<QDialogButtonBox *>();
+                QPushButton *cancel = buttons ? buttons->button(QDialogButtonBox::Cancel) : nullptr;
+                if (!cancel) {
+                    finish(QStringLiteral("Qt save dialog Cancel control missing"));
+                    return;
+                }
+                cancel->click();
+                state->phase = 21;
+            } else if (state->phase == 21) {
+                if (m_pngDialog || m_isExporting || m_pngEncoding
+                    || m_playerController->isSourceFrameImagePending()
+                    || !m_exportFrameButton->isEnabled()
+                    || !m_playerController->sourceFrameMatches(identity)) {
+                    finish(QStringLiteral("dialog cancel did not preserve confirmed frame"));
+                    return;
+                }
+                state->dialogChecks.append(QStringLiteral("cancel-preserved-identity"));
+                if (openDialog()) state->phase = 22;
+            } else if (state->phase == 22) {
+                if (!m_pngDialog || !m_pngDialog->isVisible()) {
+                    finish(QStringLiteral("save dialog disappeared before file selection"));
+                    return;
+                }
+                const QString path = pngDirectory.filePath(QStringLiteral("dialog-selected"));
+                if (!selectDialogPath(path)) return;
+                auto *buttons = m_pngDialog->findChild<QDialogButtonBox *>();
+                QPushButton *save = buttons ? buttons->button(QDialogButtonBox::Save) : nullptr;
+                if (!save || !save->isEnabled()) {
+                    finish(QStringLiteral("Qt save dialog Save control unavailable"));
+                    return;
+                }
+                save->click();
+                state->phase = 23;
+            } else if (state->phase == 23 && exportIdle) {
+                if (m_pngDialog || !validatePng(QStringLiteral("dialog-selected.png"))) {
+                    finish(QStringLiteral("dialog selected path or PNG identity mismatch"));
+                    return;
+                }
+                state->dialogChecks.append(QStringLiteral("save-added-png-suffix"));
+                if (openDialog()) state->phase = 24;
+            } else if (state->phase == 24) {
+                if (!m_pngDialog || !m_pngDialog->isVisible()) {
+                    finish(QStringLiteral("dialog unavailable before playback invalidation"));
+                    return;
+                }
+                if (!selectDialogPath(pngDirectory.filePath(QStringLiteral("dialog-played.png")))) return;
+                playVideo();
+                state->phase = 25;
+            } else if (state->phase == 25) {
+                if (m_pngDialog || !identity.isEmpty() || !m_pngExpected.isEmpty()
+                    || m_isExporting || m_exportFrameButton->isEnabled()
+                    || QFileInfo::exists(pngDirectory.filePath(QStringLiteral("dialog-played.png")))) {
+                    finish(QStringLiteral("playback retained save-dialog state or wrote output"));
+                    return;
+                }
+                state->dialogChecks.append(QStringLiteral("play-closed-dialog-without-write"));
+                locate();
+                state->phase = 26;
+            } else if (state->phase == 26 && m_playerController->sourceFrameMatches(identity)
+                       && !m_isFrameSeekPending) {
+                if (openDialog()) state->phase = 27;
+            } else if (state->phase == 27) {
+                if (!m_pngDialog || !m_pngDialog->isVisible()) {
+                    finish(QStringLiteral("dialog unavailable before media replacement"));
+                    return;
+                }
+                if (!selectDialogPath(pngDirectory.filePath(QStringLiteral("dialog-replaced.png")))) return;
+                if (!loadVideoFile(plan.value(QStringLiteral("replacement")).toString())) {
+                    finish(QStringLiteral("dialog replacement media load rejected"));
+                    return;
+                }
+                state->phase = 28;
+            } else if (state->phase == 28 && ready) {
+                if (m_pngDialog || !identity.isEmpty() || !m_pngExpected.isEmpty()
+                    || m_isExporting || m_exportFrameButton->isEnabled()
+                    || QFileInfo::exists(pngDirectory.filePath(QStringLiteral("dialog-replaced.png")))) {
+                    finish(QStringLiteral("replacement retained save-dialog state or wrote output"));
+                    return;
+                }
+                state->dialogChecks.append(QStringLiteral("replacement-closed-dialog-without-write"));
+                finish(QString());
+            }
+            return;
+        }
+        if ((state->phase == 0 || state->phase == 4) && ready) {
+            if (state->phase == 0 && plan.value(QStringLiteral("initial_pause")).toBool()) {
+                if (m_isFrameSeekPending || !m_playerController->sourceFrameMatches(identity)) return;
+            } else {
+                locate();
+            }
+            ++state->phase;
+        } else if ((state->phase == 1 || state->phase == 3 || state->phase == 5)
+                   && identity.value(QStringLiteral("valid")).toBool()
+                   && !m_isFrameSeekPending) {
+            if (identity.value(QStringLiteral("source-ordinal")).toInteger(-1) != target - 1
+                || m_currentUiFrameNumber != target
+                || (state->phase == 5
+                    && identity.value(QStringLiteral("file-id")).toInteger() == state->originalFile)) {
+                finish(QStringLiteral("UI frame conversion or file binding mismatch"));
+                return;
+            }
+            state->identities.append(identity);
+            if (stepMode) {
+                state->phase = 40;
+                return;
+            }
+            if (dialogMode) {
+                state->originalFile = identity.value(QStringLiteral("file-id")).toInteger();
+                if (openDialog()) state->phase = 20;
+                return;
+            }
+            if (state->phase == 1) {
+                state->originalFile = identity.value(QStringLiteral("file-id")).toInteger();
+                if (!m_playerController->locateIndexedSourceFrame(0)) {
+                    finish(QStringLiteral("cannot submit cancellable source-frame request"));
+                    return;
+                }
+                resetFrameSeekRequest();
+                state->phase = 2;
+            } else if (state->phase == 3) {
+                if (pngMode) {
+                    if (!startIndexedPng(pngDirectory.filePath(QStringLiteral("cfr.png")), identity, false)) {
+                        finish(QStringLiteral("cannot submit CFR PNG"));
+                        return;
+                    }
+                    state->phase = 6;
+                    return;
+                }
+                if (!loadVideoFile(plan.value(QStringLiteral("replacement")).toString())) {
+                    finish(QStringLiteral("cannot load replacement"));
+                    return;
+                }
+                if (!m_playerController->confirmedSourceFrame().isEmpty()) {
+                    finish(QStringLiteral("replacement retained old identity"));
+                    return;
+                }
+                state->phase = 4;
+            } else {
+                if (pngMode) {
+                    if (!startIndexedPng(pngDirectory.filePath(QStringLiteral("vfr.png")), identity, false)) {
+                        finish(QStringLiteral("cannot submit VFR PNG"));
+                        return;
+                    }
+                    state->phase = 15;
+                    return;
+                }
+                finish(QString());
+            }
+        } else if (state->phase == 2) {
+            if (!identity.isEmpty() || m_currentUiFrameNumber != 0) {
+                finish(QStringLiteral("cancelled source-frame identity returned"));
+                return;
+            }
+            if (++state->invalidSamples == 8) {
+                locate();
+                state->phase = 3;
+            }
+        } else if (state->phase == 6 && exportIdle) {
+            if (!validatePng(QStringLiteral("cfr.png"))
+                || startIndexedPng(pngDirectory.filePath(QStringLiteral("cfr.png")), identity, false)) {
+                finish(QStringLiteral("CFR PNG identity or overwrite protection failed"));
+                return;
+            }
+            state->pngChecks.append(QJsonObject{{QStringLiteral("kind"), QStringLiteral("overwrite-rejected")}});
+            if (!startIndexedPng(pngDirectory.filePath(QStringLiteral("early-cancel.png")), identity, false)) {
+                finish(QStringLiteral("cannot submit early-cancel PNG"));
+                return;
+            }
+            m_cancelExportButton->click();
+            state->phase = 16;
+        } else if (state->phase == 16 && exportIdle) {
+            if (!absentPng(QStringLiteral("early-cancel.png"))
+                || !startIndexedPng(pngDirectory.filePath(QStringLiteral("cancelled.png")), identity, false)) {
+                finish(QStringLiteral("early cancellation failed"));
+                return;
+            }
+            state->phase = 7;
+        } else if (state->phase == 8 && exportIdle) {
+            if (!absentPng(QStringLiteral("cancelled.png"))) {
+                finish(QStringLiteral("cancelled PNG was written"));
+                return;
+            }
+            locate();
+            state->phase = 9;
+        } else if ((state->phase == 9 || state->phase == 12)
+                   && m_playerController->sourceFrameMatches(identity) && !m_isFrameSeekPending) {
+            const QString name = state->phase == 9 ? QStringLiteral("played.png") : QStringLiteral("replaced.png");
+            if (!startIndexedPng(pngDirectory.filePath(name), identity, false)) {
+                finish(QStringLiteral("cannot submit invalidated PNG"));
+                return;
+            }
+            state->phase = state->phase == 9 ? 10 : 13;
+        } else if (state->phase == 11 && exportIdle) {
+            if (!absentPng(QStringLiteral("played.png")) || !identity.isEmpty()
+                || m_exportFrameButton->isEnabled()) {
+                finish(QStringLiteral("playback retained old PNG identity"));
+                return;
+            }
+            pauseVideo();
+            locate();
+            state->phase = 12;
+        } else if (state->phase == 14 && exportIdle && ready) {
+            if (!absentPng(QStringLiteral("replaced.png")) || !identity.isEmpty()) {
+                finish(QStringLiteral("replacement retained old PNG identity"));
+                return;
+            }
+            state->phase = 4;
+        } else if (state->phase == 15 && exportIdle) {
+            finish(validatePng(QStringLiteral("vfr.png")) ? QString()
+                : QStringLiteral("VFR PNG metadata mismatch"));
+        }
+    });
+    QTimer::singleShot(0, this, [this, plan, timer, finish]() {
+        m_playerController->setMuted(true);
+        if (plan.value(QStringLiteral("ui_frame")).toInteger() < 1
+            || plan.value(QStringLiteral("replacement_ui_frame")).toInteger() < 1
+            || !loadVideoFile(plan.value(QStringLiteral("source")).toString())) {
+            finish(QStringLiteral("invalid wiring plan"));
+            return;
+        }
+        timer->start();
+    });
+#endif
+}
+
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+void MainWindow::setupPixelPointTool()
+{
+    connect(m_playerController, &VideoPlayerController::sourceFrameImageFinished,
+            this, [this](quint64 ticket, const QImage &image, const QJsonObject &expected,
+                         const QJsonObject &after, int error) {
+        if (!m_pixelPointTicket || ticket != m_pixelPointTicket) return;
+        m_pixelPointTicket = 0;
+        if (m_isChoosingVideo || QApplication::activeModalWidget() || QApplication::activePopupWidget()
+            || error < 0 || image.isNull() || expected != after || hasIndexedFileChanged()
+            || !m_playerController->sourceFrameMatches(expected)) {
+            setStatusText(tr("当前画面已变化，未打开标点窗口。"));
+        } else if (image.size() != m_pixelPointSourceSize
+                   || m_playerController->sourceFramePixelSize() != m_pixelPointSourceSize) {
+            setStatusText(tr("抓帧像素与源视频不一致，无法标点。"));
+        } else {
+            const qint64 frameNumber = expected.value(QStringLiteral("source-ordinal")).toInteger() + 1;
+            auto *dialog = new PixelPointDialog(image, frameNumber, this);
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            m_pixelPointDialog = dialog;
+            connect(dialog, &QDialog::finished, this, [this] {
+                m_pixelPointDialog = nullptr;
+                updateExportControls();
+            });
+            dialog->open();
+        }
+        updateExportControls();
+    });
+}
+
+void MainWindow::openPixelPointTool()
+{
+    updateExportControls();
+    if (!m_pixelPointButton->isEnabled() || hasIndexedFileChanged()) return;
+    m_pixelPointSourceSize = m_playerController->sourceFramePixelSize();
+    if (m_pixelPointSourceSize.isEmpty()) {
+        setStatusText(tr("无法确认源像素网格，不支持旋转、裁剪或非方形像素的画面。"));
+        return;
+    }
+    m_pixelPointTicket = m_playerController->requestSourceFrameImage(m_playerController->confirmedSourceFrame());
+    if (!m_pixelPointTicket) setStatusText(tr("无法读取当前帧，请在暂停后重试。"));
+    updateExportControls();
+}
+#endif
+
+void MainWindow::setupIndexedPngExport()
+{
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    m_pngEncoder = new QFutureWatcher<QByteArray>(this);
+    connect(m_pngEncoder, &QFutureWatcher<QByteArray>::finished,
+            this, &MainWindow::finishIndexedPng);
+    connect(m_playerController, &VideoPlayerController::sourceFrameIdentityChanged,
+            this, [this](const QJsonObject &identity) {
+        if (!m_pngExpected.isEmpty() && identity != m_pngExpected) cancelIndexedPng();
+    });
+    connect(m_playerController, &VideoPlayerController::sourceFrameImageFinished,
+            this, [this](quint64 ticket, const QImage &image, const QJsonObject &expected,
+                         const QJsonObject &after, int error) {
+        if (!m_pngTicket || ticket != m_pngTicket) {
+            const quint64 generation = std::exchange(m_pausedRestoreGenerationAfterCapture, 0);
+            if (generation != 0 && generation == m_mediaGeneration) restorePausedSourceFrame();
+            updateExportControls();
+            return;
+        }
+        m_pngTicket = 0;
+        if (error < 0 || image.isNull() || expected != m_pngExpected || after != expected
+            || !m_playerController->sourceFrameMatches(expected)) {
+            cancelIndexedPng();
+            setExportStatus(tr("截图已失效，未保存。"));
+            return;
+        }
+        m_pngEncoding = true;
+        m_pngEncodeEpoch = m_pngEpoch;
+        const QString sourcePath = m_activeExportVideoPath;
+        setExportStatus(tr("正在编码 PNG…"));
+        m_pngEncoder->setFuture(QtConcurrent::run([image, expected, sourcePath]() {
+            QImage tagged = image;
+            tagged.setText(QStringLiteral("VideoMagic.Identity"),
+                QString::fromUtf8(QJsonDocument(expected).toJson(QJsonDocument::Compact)));
+            tagged.setText(QStringLiteral("VideoMagic.SourcePath"), sourcePath);
+            tagged.setText(QStringLiteral("VideoMagic.UiFrame"),
+                QString::number(expected.value(QStringLiteral("source-ordinal")).toInteger() + 1));
+            QByteArray bytes;
+            QBuffer buffer(&bytes);
+            if (!buffer.open(QIODevice::WriteOnly) || !tagged.save(&buffer, "PNG")) {
+                return QByteArray();
+            }
+            return bytes;
+        }));
+        updateExportControls();
+    });
+#endif
+}
+
+void MainWindow::exportIndexedPng()
+{
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    updateExportControls();
+    if (!m_exportFrameButton->isEnabled() || m_pngDialog) return;
+    if (canRequestPreviewPng()) {
+        m_pendingPreviewPng = true;
+        restorePausedSourceFrame();
+        if (m_pendingPreviewPng && !m_isFrameSeekPending) setStatusText(tr("等待确认画面后保存 PNG"));
+        updateExportControls();
+        return;
+    }
+    const QJsonObject expected = m_playerController->confirmedSourceFrame();
+    if (!m_playerController->sourceFrameMatches(expected) || hasIndexedFileChanged()) return;
+    m_pngExpected = expected;
+    auto *dialog = new QFileDialog(this);
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    if (QCoreApplication::arguments().contains(QStringLiteral("--verify-png-dialog"))) {
+        dialog->setOption(QFileDialog::DontUseNativeDialog);
+    }
+#endif
+    dialog->setWindowTitle(tr("保存已确认帧"));
+    dialog->setDirectory(QFileInfo(defaultExportPath(m_currentUiFrameNumber)).absolutePath());
+    dialog->selectFile(defaultExportPath(m_currentUiFrameNumber));
+    dialog->setNameFilter(tr("PNG 图片 (*.png)"));
+    m_pngDialog = dialog;
+    dialog->setAcceptMode(QFileDialog::AcceptSave);
+    dialog->setFileMode(QFileDialog::AnyFile);
+    dialog->setDefaultSuffix(QStringLiteral("png"));
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog, &QFileDialog::accepted, this, [this, dialog, expected]() {
+        const QStringList files = dialog->selectedFiles();
+        m_pngDialog = nullptr;
+        m_pngExpected = {};
+        if (!files.isEmpty()) {
+            const QString path = files.first();
+            startIndexedPng(path, expected, QFileInfo::exists(path));
+        }
+        updateExportControls();
+    });
+    connect(dialog, &QFileDialog::rejected, this, [this]() {
+        m_pngDialog = nullptr;
+        m_pngExpected = {};
+        updateExportControls();
+    });
+    dialog->open();
+    updateExportControls();
+#endif
+}
+
+bool MainWindow::startIndexedPng(const QString &outputPath, const QJsonObject &expected,
+                                 bool replaceAllowed)
+{
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    updateExportControls();
+    const QFileInfo target(outputPath);
+    if (!m_exportFrameButton->isEnabled() || m_pngEncoding || m_pngDialog
+        || target.suffix().compare(QStringLiteral("png"), Qt::CaseInsensitive) != 0
+        || target.absoluteFilePath().compare(m_currentVideoPath, Qt::CaseInsensitive) == 0
+        || !QFileInfo(target.absolutePath()).isDir()
+        || (target.exists() && (!replaceAllowed || !target.isFile()))
+        || hasIndexedFileChanged() || !m_playerController->sourceFrameMatches(expected)) {
+        setExportStatus(tr("无法保存：帧已失效或 PNG 路径不可用。"));
+        return false;
+    }
+    const quint64 ticket = m_playerController->requestSourceFrameImage(expected);
+    if (!ticket) {
+        setExportStatus(tr("截图请求被拒绝。"));
+        return false;
+    }
+    ++m_pngEpoch;
+    m_pngTicket = ticket;
+    m_pngExpected = expected;
+    m_pngReplaceAllowed = replaceAllowed;
+    m_pngMediaGeneration = m_mediaGeneration;
+    m_activeExportVideoPath = m_currentVideoPath;
+    m_activeExportOutputPath = target.absoluteFilePath();
+    m_activeExportUiFrameNumber = m_currentUiFrameNumber;
+    m_isExporting = true;
+    m_isCancelingExport = false;
+    m_exportPathLabel->setText(QStringLiteral("—"));
+    m_exportPathLabel->setToolTip(QString());
+    setExportStatus(tr("正在读取已确认帧…"));
+    updatePlaybackControls();
+    return true;
+#else
+    Q_UNUSED(outputPath);
+    Q_UNUSED(expected);
+    Q_UNUSED(replaceAllowed);
+    return false;
+#endif
+}
+
+void MainWindow::cancelIndexedPng()
+{
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    ++m_pngEpoch;
+    m_playerController->cancelSourceFrameImage();
+    m_pngTicket = 0;
+    m_pngExpected = {};
+    if (m_pngDialog) {
+        QFileDialog *dialog = m_pngDialog;
+        m_pngDialog = nullptr;
+        dialog->reject();
+    }
+    if (m_isExporting) {
+        clearActiveExportTask();
+        setExportStatus(tr("截图已取消，未保存。"));
+    }
+    updatePlaybackControls();
+#endif
+}
+
+void MainWindow::finishIndexedPng()
+{
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    m_pngEncoding = false;
+    if (m_pngEncodeEpoch != m_pngEpoch) {
+        updatePlaybackControls();
+        return;
+    }
+    if (m_pngExpected.isEmpty() || m_pngMediaGeneration != m_mediaGeneration
+        || m_activeExportVideoPath != m_currentVideoPath || hasIndexedFileChanged()
+        || !m_playerController->sourceFrameMatches(m_pngExpected)) {
+        cancelIndexedPng();
+        setExportStatus(tr("截图已失效，未保存。"));
+        return;
+    }
+    const QByteArray bytes = m_pngEncoder->result();
+    QSaveFile output(m_activeExportOutputPath);
+    output.setDirectWriteFallback(false);
+    const bool targetAllowed = m_pngReplaceAllowed || !QFileInfo::exists(m_activeExportOutputPath);
+    const bool saved = targetAllowed && !bytes.isEmpty() && output.open(QIODevice::WriteOnly)
+        && output.write(bytes) == bytes.size() && output.commit();
+    const QString videoPath = m_activeExportVideoPath;
+    const QString outputPath = m_activeExportOutputPath;
+    const qint64 uiFrame = m_activeExportUiFrameNumber;
+    m_pngExpected = {};
+    if (saved) {
+        handleExportSucceeded(videoPath, uiFrame, outputPath);
+    } else {
+        handleExportFailed(videoPath, uiFrame, tr("PNG 编码或原子保存失败。"));
+    }
+    updatePlaybackControls();
 #endif
 }
 
@@ -3572,6 +6277,78 @@ void MainWindow::connectUi()
 
 void MainWindow::connectPlayerController()
 {
+    connect(m_playerController, &VideoPlayerController::sourceFrameIdentityChanged,
+        this, [this](const QJsonObject &identity) {
+        if (!m_playerController->supportsIndexedFrameLocation()) {
+            return;
+        }
+        if (identity.value(QStringLiteral("valid")).toBool()) {
+            const qint64 ordinal = identity.value(QStringLiteral("source-ordinal")).toInteger(-1);
+            if (!m_isFrameSeekPending || !isValidUiFrameNumber(toUiFrameNumber(ordinal), m_frameIndex)
+                || !m_playerController->sourceFrameMatches(identity)
+                || (m_activeSeekUiFrameNumber != 0
+                    && toUiFrameNumber(ordinal) != m_activeSeekUiFrameNumber)) {
+                return;
+            }
+            m_isFrameSeekPending = false;
+            m_activeSeekUiFrameNumber = 0;
+            m_queuedSeekUiFrameNumber = 0;
+            m_isTimePreview = false;
+            updateCurrentFrameFromInternalIndex(ordinal);
+            setStatusText(tr("已确认第%1帧").arg(toUiFrameNumber(ordinal)));
+        } else {
+            const bool interrupted = m_isFrameSeekPending;
+            m_isFrameSeekPending = false;
+            m_activeSeekUiFrameNumber = 0;
+            m_queuedSeekUiFrameNumber = 0;
+            updateCurrentFrameFromInternalIndex(-1);
+            if (interrupted) {
+                m_pendingPreviewPng = false;
+                setStatusText(tr("源帧确认已中断"));
+            }
+        }
+        updatePlaybackControls();
+        if (identity.value(QStringLiteral("valid")).toBool()) {
+            if (m_pendingPreviewPng) {
+                QTimer::singleShot(0, this, [this, identity]() {
+                    if (!m_pendingPreviewPng) return;
+                    m_pendingPreviewPng = false;
+                    if (!QApplication::activeModalWidget() && !QApplication::activePopupWidget()
+                        && m_playerController->sourceFrameMatches(identity)) {
+                        exportIndexedPng();
+                    } else {
+                        updateExportControls();
+                    }
+                });
+            } else if (m_pendingPausedStep != FrameStepDirection::None)
+                QTimer::singleShot(0, this, &MainWindow::resumePendingFrameStep);
+            else scheduleHeldFrameStep();
+        }
+    });
+    connect(m_playerController, &VideoPlayerController::timeSeekCommandsDrained, this, [this] {
+        if (m_isTimePreview && (m_pendingPausedStep != FrameStepDirection::None || m_pendingPreviewPng)) {
+            restorePausedSourceFrame();
+        }
+    });
+    connect(m_playerController, &VideoPlayerController::sourceFrameLocationFailed,
+        this, [this](const QString &message) {
+        resetFrameSeekRequest();
+        updateCurrentFrameFromInternalIndex(-1);
+        setStatusText(message);
+        updatePlaybackControls();
+    });
+    connect(m_playerController, &VideoPlayerController::sourceFrameIndexProgress,
+        this, [this](qint64 frames) {
+        if (m_isFrameSeekPending) {
+            m_playerSourceIndexFrames = frames;
+            clearFrameStepKeyState();
+            setStatusText(m_activeSeekUiFrameNumber > 0
+                ? tr("等待第%1帧：播放器已索引%2 / %3")
+                    .arg(m_activeSeekUiFrameNumber).arg(frames).arg(totalFrameText())
+                : tr("正在索引暂停画面：%1 / %2")
+                    .arg(frames).arg(totalFrameText()));
+        }
+    });
     connect(m_playerController, &VideoPlayerController::positionChanged,
             this, &MainWindow::handlePositionChanged);
     connect(m_playerController, &VideoPlayerController::durationChanged,
@@ -3590,7 +6367,9 @@ void MainWindow::connectPlayerController()
 
 void MainWindow::connectVideoFrameSink()
 {
-    QVideoSink *videoSink = m_videoWidget->videoSink();
+#ifndef VIDEOMAGIC_USE_LIBMPV
+    auto *videoWidget = qobject_cast<QVideoWidget *>(m_videoWidget);
+    QVideoSink *videoSink = videoWidget ? videoWidget->videoSink() : nullptr;
     if (!videoSink || videoSink == m_connectedVideoSink) {
         return;
     }
@@ -3604,6 +6383,7 @@ void MainWindow::connectVideoFrameSink()
         &QVideoSink::videoFrameChanged,
         this,
         &MainWindow::handleVideoFrameChanged);
+    #endif
 }
 
 void MainWindow::connectMediaProbeService()
@@ -3764,6 +6544,7 @@ void MainWindow::resetFrameIndex()
 
 void MainWindow::resetFrameExport()
 {
+    cancelIndexedPng();
     clearActiveExportTask();
     setExportStatus(tr("等待导出。"));
     m_exportPathLabel->setText(QStringLiteral("—"));
@@ -3996,6 +6777,7 @@ void MainWindow::setMediaInfoStatus(const QString &statusText)
 void MainWindow::setFrameIndexStatus(const QString &statusText)
 {
     m_frameIndexStatusLabel->setText(statusText);
+    updatePlayerWaitNotice();
 }
 
 bool MainWindow::hasUsableFrameIndex() const
@@ -4042,6 +6824,11 @@ qint64 MainWindow::frameSeekReferenceInternalIndex() const
     if (!hasUsableFrameIndex()) {
         return -1;
     }
+    if (m_playerController->supportsIndexedFrameLocation()) {
+        const QJsonObject identity = m_playerController->confirmedSourceFrame();
+        return m_playerController->sourceFrameMatches(identity)
+            ? identity.value(QStringLiteral("source-ordinal")).toInteger(-1) : -1;
+    }
 
     if (isValidUiFrameNumber(m_queuedSeekUiFrameNumber, m_frameIndex)) {
         return toInternalFrameIndex(m_queuedSeekUiFrameNumber);
@@ -4055,9 +6842,115 @@ qint64 MainWindow::frameSeekReferenceInternalIndex() const
     return currentInternalFrameIndex();
 }
 
+void MainWindow::restorePausedSourceFrame()
+{
+    if (!m_playerController->supportsIndexedFrameLocation()
+        || (m_isTimePreview && m_pendingPausedStep == FrameStepDirection::None && !m_pendingPreviewPng)
+        || !m_hasMedia || !hasUsableFrameIndex() || m_isBuildingFrameIndex
+        || m_playbackState == PlaybackTypes::PlayingState
+        || m_mediaStatus == PlaybackTypes::EndOfMedia
+        || m_isFrameSeekPending || m_isSeeking || m_isExporting
+        || m_frameExportService->isRunning()
+        || m_isSequenceExporting || m_frameSequenceExportService->isRunning()
+        || m_isCreatingSequenceVideo || m_frameSequenceVideoService->isRunning()
+        || m_isTranscoding || m_videoTranscodeService->isRunning()
+        || m_playerController->sourceFrameMatches(m_playerController->confirmedSourceFrame())) {
+        return;
+    }
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    if (m_playerController->isSourceFrameImagePending()) {
+        m_pausedRestoreGenerationAfterCapture = m_mediaGeneration;
+        return;
+    }
+#endif
+    if (hasIndexedFileChanged()) {
+        invalidateChangedFrameIndex();
+        return;
+    }
+    if (!m_playerController->locatePausedSourceFrame()) {
+        return;
+    }
+    m_isFrameSeekPending = true;
+    m_activeSeekUiFrameNumber = 0;
+    m_queuedSeekUiFrameNumber = 0;
+    m_playerSourceIndexFrames = 0;
+    setStatusText(tr("正在确认暂停画面"));
+    updatePlaybackControls();
+}
+
+bool MainWindow::canRequestPreviewPng() const
+{
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    return m_isTimePreview && m_playbackState != PlaybackTypes::PlayingState
+        && m_mediaStatus != PlaybackTypes::EndOfMedia && m_pendingPausedStep == FrameStepDirection::None
+        && m_hasIndexedFileInfo && !m_pngEncoding && !m_pngDialog && canPrepareFrameStep();
+#else
+    return false;
+#endif
+}
+
+bool MainWindow::canPrepareFrameStep() const
+{
+    const bool canAcquireFrame = hasUsableFrameIndex() || m_isBuildingFrameIndex
+        || (m_playerController->supportsNativeFrameStep()
+            && !m_playerController->supportsIndexedFrameLocation());
+    return m_hasMedia && canAcquireFrame && !m_pendingPreviewPng
+        && !m_isFrameSeekPending && !m_isSeeking
+        && m_mediaStatus != PlaybackTypes::LoadingMedia
+        && m_mediaStatus != PlaybackTypes::InvalidMedia
+        && !m_isExporting && !m_isCancelingExport && !m_frameExportService->isRunning()
+        && !m_playerController->isSourceFrameImagePending()
+        && !m_isSequenceExporting && !m_frameSequenceExportService->isRunning()
+        && !m_isCreatingSequenceVideo && !m_frameSequenceVideoService->isRunning()
+        && !m_isTranscoding && !m_videoTranscodeService->isRunning();
+}
+
+void MainWindow::requestFrameStep(FrameStepDirection direction)
+{
+    if (direction == FrameStepDirection::None || m_pendingPausedStep != FrameStepDirection::None) return;
+    if (m_playbackState == PlaybackTypes::PausedState && canUseFrameStepKeys()) {
+        stepFrameByDirection(direction);
+        return;
+    }
+    if (!canPrepareFrameStep()) return;
+    m_pendingPausedStep = direction;
+    m_playerController->pause();
+    if (m_playbackState == PlaybackTypes::PausedState) restorePausedSourceFrame();
+    if (!hasUsableFrameIndex() && m_isBuildingFrameIndex) {
+        setStatusText(tr("等待帧索引就绪后逐帧"));
+    }
+    QTimer::singleShot(0, this, &MainWindow::resumePendingFrameStep);
+}
+
+void MainWindow::resumePendingFrameStep()
+{
+    if (m_pendingPausedStep == FrameStepDirection::None
+        || m_playbackState != PlaybackTypes::PausedState || !canUseFrameStepKeys()) return;
+    const FrameStepDirection direction = m_pendingPausedStep;
+    m_pendingPausedStep = FrameStepDirection::None;
+    stepFrameByDirection(direction);
+}
+
 bool MainWindow::stepFrameByDirection(FrameStepDirection direction)
 {
-    if (!m_hasMedia || !hasUsableFrameIndex()) {
+    const bool indexed = m_playerController->supportsIndexedFrameLocation();
+    if (!indexed && m_playerController->supportsNativeFrameStep()) {
+        if (!canUseFrameStepKeys() || direction == FrameStepDirection::None) {
+            return false;
+        }
+        const bool accepted = m_playerController->stepFrame(
+            direction == FrameStepDirection::Backward ? -1 : 1);
+        if (!accepted) {
+            setStatusText(tr("播放器尚未就绪，请稍后重试逐帧"));
+        }
+        return accepted;
+    }
+    if (!m_hasMedia || !hasUsableFrameIndex()
+        || (indexed && !canUseFrameStepKeys())) {
+        return false;
+    }
+    if (indexed && hasIndexedFileChanged()) {
+        invalidateChangedFrameIndex();
         return false;
     }
 
@@ -4089,15 +6982,43 @@ bool MainWindow::stepFrameByDirection(FrameStepDirection direction)
         return false;
     }
 
-    seekToUiFrame(targetUiFrameNumber);
+    seekToUiFrame(targetUiFrameNumber,
+                  indexed && isFrameStepDirectionHeld(direction));
     return m_isFrameSeekPending
         && (m_activeSeekUiFrameNumber == targetUiFrameNumber
             || m_queuedSeekUiFrameNumber == targetUiFrameNumber);
 }
 
-void MainWindow::seekToUiFrame(qint64 uiFrameNumber)
+void MainWindow::seekToUiFrame(qint64 uiFrameNumber, bool keepFrameStepKeys)
 {
-    if (!m_hasMedia
+    if (m_playerController->supportsIndexedFrameLocation()) {
+        if (!m_hasMedia || !hasUsableFrameIndex()
+            || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)
+            || m_isSequenceExporting || m_frameSequenceExportService->isRunning()
+            || m_isCreatingSequenceVideo || m_frameSequenceVideoService->isRunning()
+            || m_isTranscoding || m_videoTranscodeService->isRunning()) {
+            return;
+        }
+        if (!keepFrameStepKeys) {
+            clearFrameStepKeyState();
+        }
+        m_pendingPreviewPng = false;
+        m_pendingPausedStep = FrameStepDirection::None;
+        if (!m_playerController->locateIndexedSourceFrame(toInternalFrameIndex(uiFrameNumber))) {
+            clearFrameStepKeyState();
+            setStatusText(tr("源帧定位请求被拒绝"));
+            return;
+        }
+        m_isFrameSeekPending = true;
+        m_activeSeekUiFrameNumber = uiFrameNumber;
+        m_queuedSeekUiFrameNumber = 0;
+        m_playerSourceIndexFrames = 0;
+        setStatusText(tr("正在确认第%1帧").arg(uiFrameNumber));
+        updatePlaybackControls();
+        return;
+    }
+    if (!m_playerController->supportsPreciseFrameAccess()
+        || !m_hasMedia
         || !hasUsableFrameIndex()
         || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)
         || m_isSequenceExporting
@@ -4127,7 +7048,8 @@ void MainWindow::seekToUiFrame(qint64 uiFrameNumber)
 
 void MainWindow::performFrameSeek(qint64 uiFrameNumber)
 {
-    if (!m_hasMedia
+    if (!m_playerController->supportsPreciseFrameAccess()
+        || !m_hasMedia
         || !hasUsableFrameIndex()
         || !isValidUiFrameNumber(uiFrameNumber, m_frameIndex)
         || m_isSequenceExporting
@@ -4153,6 +7075,7 @@ void MainWindow::performFrameSeek(qint64 uiFrameNumber)
     m_isSeeking = false;
     m_activeSeekUiFrameNumber = uiFrameNumber;
     m_queuedSeekUiFrameNumber = 0;
+    m_playerSourceIndexFrames = 0;
     ++m_nextFrameSeekRequestId;
     if (m_nextFrameSeekRequestId == 0) {
         ++m_nextFrameSeekRequestId;
@@ -4173,11 +7096,11 @@ void MainWindow::performFrameSeek(qint64 uiFrameNumber)
             .arg(playbackStateText(m_playbackState))
             .arg(m_activeSeekMediaGeneration)
             .arg(playbackDiagnosticTaskState()));
-    if (m_playbackState == QMediaPlayer::PlayingState) {
+    if (m_playbackState == PlaybackTypes::PlayingState) {
 #ifndef NDEBUG
         ++m_frameSeekPauseRequestCount;
 #endif
-        m_playbackState = QMediaPlayer::PausedState;
+        m_playbackState = PlaybackTypes::PausedState;
         m_playerController->pause();
     }
 
@@ -4265,12 +7188,20 @@ void MainWindow::finishFrameSeekRequest()
 
 void MainWindow::resetFrameSeekRequest()
 {
+    m_pendingPausedStep = FrameStepDirection::None;
+    m_pendingPreviewPng = false;
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    m_pixelPointTicket = 0;
+    m_pausedRestoreGenerationAfterCapture = 0;
+#endif
+    m_playerController->cancelIndexedSourceFrame();
     m_frameSeekTimeoutTimer->stop();
     clearFrameSeekDeliveryState();
     m_isFrameSeekPending = false;
     m_activeSeekUiFrameNumber = 0;
     m_queuedSeekUiFrameNumber = 0;
     clearFrameStepKeyState();
+    updatePlayerWaitNotice();
 }
 
 void MainWindow::clearFrameSeekDeliveryState()
@@ -4292,7 +7223,7 @@ void MainWindow::stopFrameSeekDecodePulse()
     if (m_isFrameSeekDecodePulse) {
         m_playerController->pause();
         m_isFrameSeekDecodePulse = false;
-        m_playbackState = QMediaPlayer::PausedState;
+        m_playbackState = PlaybackTypes::PausedState;
     }
     restoreFrameSeekAudio();
 }
@@ -4441,13 +7372,19 @@ bool MainWindow::mapVideoFrameTimestamp(qint64 startTimeUs,
 
 bool MainWindow::canUseFrameStepKeys() const
 {
+    if (m_playerController->supportsIndexedFrameLocation()
+        && (!hasUsableFrameIndex() || m_isFrameSeekPending
+            || m_playerController->isSourceFrameImagePending()
+            || !m_playerController->sourceFrameMatches(m_playerController->confirmedSourceFrame()))) {
+        return false;
+    }
     return m_hasMedia
-        && hasUsableFrameIndex()
-        && !m_isBuildingFrameIndex
+        && (m_playerController->supportsNativeFrameStep() || hasUsableFrameIndex())
+        && (m_playerController->supportsNativeFrameStep() || !m_isBuildingFrameIndex)
         && !m_isSeeking
-        && m_mediaStatus != QMediaPlayer::NoMedia
-        && m_mediaStatus != QMediaPlayer::LoadingMedia
-        && m_mediaStatus != QMediaPlayer::InvalidMedia
+        && m_mediaStatus != PlaybackTypes::NoMedia
+        && m_mediaStatus != PlaybackTypes::LoadingMedia
+        && m_mediaStatus != PlaybackTypes::InvalidMedia
         && !m_isExporting
         && !m_isCancelingExport
         && !m_frameExportService->isRunning()
@@ -4460,7 +7397,8 @@ bool MainWindow::canUseFrameStepKeys() const
         && !m_isTranscoding
         && !m_isCancelingTranscode
         && !m_videoTranscodeService->isRunning()
-        && m_frameNumberEdit->isEnabled();
+        && (m_playerController->supportsNativeFrameStep()
+            || m_frameNumberEdit->isEnabled());
 }
 
 bool MainWindow::isFrameStepDirectionHeld(
@@ -4493,12 +7431,15 @@ void MainWindow::handleFrameStepKeyPressed(FrameStepDirection direction)
 
     m_frameStepDirection = direction;
     m_isFrameStepContinuous = false;
-    if (!canUseFrameStepKeys()) {
+    if (!canUseFrameStepKeys() && !canPrepareFrameStep()) {
         clearFrameStepKeyState();
         return;
     }
 
-    m_frameStepHoldTimer->start(kFrameStepHoldThresholdMs);
+    if (m_playerController->supportsIndexedFrameLocation()
+        || !m_playerController->supportsNativeFrameStep()) {
+        m_frameStepHoldTimer->start(kFrameStepHoldThresholdMs);
+    }
 
     logPlaybackDiagnostic(
         QStringLiteral("FRAME_STEP_KEY_PRESS direction=%1 current_ui=%2")
@@ -4506,7 +7447,7 @@ void MainWindow::handleFrameStepKeyPressed(FrameStepDirection direction)
                      ? QStringLiteral("backward")
                      : QStringLiteral("forward"))
             .arg(m_currentUiFrameNumber));
-    requestHeldFrameStep();
+    requestFrameStep(direction);
 }
 
 void MainWindow::handleFrameStepKeyReleased(FrameStepDirection direction)
@@ -4538,7 +7479,10 @@ void MainWindow::handleFrameStepKeyReleased(FrameStepDirection direction)
         m_frameStepDirection = FrameStepDirection::None;
     } else if (switchedToOtherHeldDirection) {
         m_isFrameStepContinuous = false;
-        m_frameStepHoldTimer->start(kFrameStepHoldThresholdMs);
+        if (m_playerController->supportsIndexedFrameLocation()
+            || !m_playerController->supportsNativeFrameStep()) {
+            m_frameStepHoldTimer->start(kFrameStepHoldThresholdMs);
+        }
     }
 
     logPlaybackDiagnostic(
@@ -4548,8 +7492,25 @@ void MainWindow::handleFrameStepKeyReleased(FrameStepDirection direction)
 
 void MainWindow::requestHeldFrameStep()
 {
-    if (!isFrameStepDirectionHeld(m_frameStepDirection)
-        || !canUseFrameStepKeys()) {
+    if (!isFrameStepDirectionHeld(m_frameStepDirection)) {
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+        qInfo() << "HOLD_TRACE_REJECT reason=not_held";
+#endif
+        clearFrameStepKeyState();
+        return;
+    }
+    if (m_playerController->supportsIndexedFrameLocation() && m_isFrameSeekPending) {
+        return;
+    }
+    if (!canUseFrameStepKeys()) {
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+        qInfo().noquote() << "HOLD_TRACE_REJECT reason=not_allowed"
+            << "active=" << (QApplication::activeWindow() == this)
+            << "pending=" << m_isFrameSeekPending << "seeking=" << m_isSeeking
+            << "identity=" << QString::fromUtf8(QJsonDocument(
+                m_playerController->confirmedSourceFrame()).toJson(QJsonDocument::Compact))
+            << playbackDiagnosticTaskState();
+#endif
         clearFrameStepKeyState();
         return;
     }
@@ -4563,6 +7524,10 @@ void MainWindow::requestHeldFrameStep()
     }
 
     if (!stepFrameByDirection(m_frameStepDirection)) {
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+        qInfo() << "HOLD_TRACE_REJECT reason=step_refused"
+            << "ui_frame=" << m_currentUiFrameNumber;
+#endif
         clearFrameStepKeyState();
         return;
     }
@@ -4577,13 +7542,29 @@ void MainWindow::scheduleHeldFrameStep()
         || !isFrameStepDirectionHeld(m_frameStepDirection)) {
         return;
     }
-    QTimer::singleShot(0, this, [this]() {
+    const int interval = m_playerController->supportsIndexedFrameLocation()
+        ? kIndexedFrameStepRepeatIntervalMs : 0;
+    QTimer::singleShot(interval, this, [this]() {
+        if (!m_isFrameStepContinuous) {
+            return;
+        }
         requestHeldFrameStep();
     });
 }
 
 void MainWindow::clearFrameStepKeyState()
 {
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    if (m_isDKeyPressed || m_isFKeyPressed || m_isFrameStepContinuous) {
+        qInfo() << "HOLD_TRACE_CLEAR d=" << m_isDKeyPressed << "f=" << m_isFKeyPressed
+            << "continuous=" << m_isFrameStepContinuous
+            << "pending=" << m_isFrameSeekPending << "seeking=" << m_isSeeking;
+    }
+#endif
+    if (m_isDKeyPressed || m_isFKeyPressed) {
+        logPlaybackDiagnostic(QStringLiteral("FRAME_STEP_HOLD_CLEAR pending=%1 seeking=%2 continuous=%3 allowed=%4")
+            .arg(m_isFrameSeekPending).arg(m_isSeeking).arg(m_isFrameStepContinuous).arg(canUseFrameStepKeys()));
+    }
     m_frameStepHoldTimer->stop();
     m_isDKeyPressed = false;
     m_isFKeyPressed = false;
@@ -4599,8 +7580,15 @@ void MainWindow::updateFrameDisplays()
 
 void MainWindow::updateCurrentFrame(qint64 position)
 {
+    if (m_playerController->supportsIndexedFrameLocation()) {
+        const QJsonObject identity = m_playerController->confirmedSourceFrame();
+        updateCurrentFrameFromInternalIndex(identity.value(QStringLiteral("valid")).toBool()
+            ? identity.value(QStringLiteral("source-ordinal")).toInteger(-1) : -1);
+        return;
+    }
     qint64 internalFrameIndex = -1;
-    if (hasUsableFrameIndex()) {
+    if (m_playerController->supportsPreciseFrameAccess()
+        && hasUsableFrameIndex()) {
         const qint64 safePosition = qBound<qint64>(
             0,
             position,
@@ -4615,7 +7603,7 @@ void MainWindow::updateCurrentFrame(qint64 position)
 void MainWindow::updateCurrentFrameFromInternalIndex(
     qint64 internalFrameIndex)
 {
-    QString currentFrameText = QStringLiteral("—");
+    QString currentFrameText = m_isTimePreview ? tr("未确认") : QStringLiteral("—");
     const qint64 uiFrameNumber = toUiFrameNumber(internalFrameIndex);
     if (isValidUiFrameNumber(uiFrameNumber, m_frameIndex)) {
         m_currentUiFrameNumber = uiFrameNumber;
@@ -4632,6 +7620,8 @@ void MainWindow::updateCurrentFrameFromInternalIndex(
 void MainWindow::updateFrameControls()
 {
     const bool canSeekByFrame = m_hasMedia
+        && (m_playerController->supportsPreciseFrameAccess()
+            || m_playerController->supportsIndexedFrameLocation())
         && hasUsableFrameIndex()
         && !m_isSequenceExporting
         && !m_frameSequenceExportService->isRunning()
@@ -4648,12 +7638,21 @@ void MainWindow::updateFrameControls()
 
     m_frameNumberEdit->setEnabled(canSeekByFrame);
     m_seekFrameButton->setEnabled(canSeekByFrame);
+    const bool canStepNatively = m_playerController->supportsNativeFrameStep()
+        && !m_playerController->supportsIndexedFrameLocation()
+        && canUseFrameStepKeys();
+    const bool canStepByFrame = canSeekByFrame
+        && (!m_playerController->supportsIndexedFrameLocation() || canUseFrameStepKeys());
+    const bool canConfirmBeforeStep = canPrepareFrameStep()
+        && (m_playbackState != PlaybackTypes::PausedState || m_isTimePreview);
     m_previousFrameButton->setEnabled(
-        canSeekByFrame && internalFrameIndex > 0);
+        canStepNatively || (canStepByFrame && internalFrameIndex > 0)
+        || canConfirmBeforeStep);
     m_nextFrameButton->setEnabled(
-        canSeekByFrame
+        canStepNatively || (canStepByFrame
         && internalFrameIndex >= 0
-        && internalFrameIndex < lastInternalFrameIndex);
+        && internalFrameIndex < lastInternalFrameIndex)
+        || canConfirmBeforeStep);
 
     if (canSeekByFrame
         && isValidUiFrameNumber(m_currentUiFrameNumber, m_frameIndex)
@@ -4667,7 +7666,10 @@ void MainWindow::updateFrameControls()
 
 void MainWindow::updateExportControls()
 {
-    const bool hasValidCurrentFrame = hasUsableFrameIndex()
+    const bool indexedFrame = m_playerController->supportsIndexedFrameLocation()
+        && m_playerController->sourceFrameMatches(m_playerController->confirmedSourceFrame());
+    const bool hasValidCurrentFrame = (m_playerController->supportsPreciseFrameAccess() || indexedFrame)
+        && hasUsableFrameIndex()
         && isValidUiFrameNumber(m_currentUiFrameNumber, m_frameIndex);
     m_exportFrameLabel->setText(
         hasValidCurrentFrame
@@ -4677,6 +7679,7 @@ void MainWindow::updateExportControls()
     const bool canExport = m_hasMedia
         && hasValidCurrentFrame
         && m_hasIndexedFileInfo
+        && !m_isSeeking
         && !m_isFrameSeekPending
         && !m_isExporting
         && !m_frameExportService->isRunning()
@@ -4686,11 +7689,22 @@ void MainWindow::updateExportControls()
         && !m_frameSequenceVideoService->isRunning()
         && !m_isTranscoding
         && !m_videoTranscodeService->isRunning();
-    m_exportFrameButton->setEnabled(canExport);
+    bool pngBusy = m_playerController->isSourceFrameImagePending();
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    pngBusy = pngBusy || m_pngEncoding || m_pngDialog;
+    m_pixelPointButton->setEnabled(canExport && indexedFrame && !m_isTimePreview
+        && m_playbackState == PlaybackTypes::PausedState && !pngBusy
+        && !m_pendingPreviewPng && !m_pixelPointDialog);
+#endif
+    const bool canSavePng = !pngBusy && !m_pendingPreviewPng && (canExport || canRequestPreviewPng());
+    m_exportFrameButton->setEnabled(canSavePng);
+    m_playerPngButton->setEnabled(canSavePng);
+    m_playerPngButton->setToolTip(m_isTimePreview ? tr("确认当前画面后保存 PNG") : tr("保存当前帧PNG"));
     m_cancelExportButton->setEnabled(
         m_isExporting
         && !m_isCancelingExport
-        && m_frameExportService->isRunning());
+        && (m_frameExportService->isRunning()
+            || m_playerController->supportsIndexedFrameLocation()));
     updateFrameSequenceExportControls();
 }
 
@@ -5216,7 +8230,7 @@ void MainWindow::launchFrameSequenceExport(
     m_sequenceExportTotalCount = totalCount;
     m_isSequenceExporting = true;
     m_isCancelingSequenceExport = false;
-    if (m_playbackState == QMediaPlayer::PlayingState) {
+    if (m_playbackState == PlaybackTypes::PlayingState) {
         m_playerController->pause();
     }
     m_sequenceExportProgressBar->setValue(0);
@@ -5475,7 +8489,7 @@ void MainWindow::setFrameSequenceVideoStatus(const QString &statusText)
 
 void MainWindow::completeFrameStepKeyVerification()
 {
-#ifndef NDEBUG
+#if !defined(NDEBUG) && !defined(VIDEOMAGIC_USE_LIBMPV)
     if (!m_isFrameStepKeyVerificationPending
         || !m_hasMedia
         || !hasUsableFrameIndex()
@@ -5491,8 +8505,8 @@ void MainWindow::completeFrameStepKeyVerification()
 
     QSignalBlocker controllerSignalBlocker(m_playerController);
     m_isBuildingFrameIndex = false;
-    m_mediaStatus = QMediaPlayer::LoadedMedia;
-    m_playbackState = QMediaPlayer::PausedState;
+    m_mediaStatus = PlaybackTypes::LoadedMedia;
+    m_playbackState = PlaybackTypes::PausedState;
 
     const auto moveToUiFrame = [this](qint64 uiFrameNumber) {
         resetFrameSeekRequest();
@@ -5762,26 +8776,26 @@ void MainWindow::completeFrameStepKeyVerification()
     const bool mutedBeforePlayingSeek = m_muteButton->isChecked();
     m_frameSeekPauseRequestCount = 0;
     bool playingPauseValid = moveToUiFrame(100);
-    m_playbackState = QMediaPlayer::PlayingState;
+    m_playbackState = PlaybackTypes::PlayingState;
     sendKey(m_nextFrameButton, QEvent::KeyPress, Qt::Key_F);
     QApplication::processEvents();
     playingPauseValid = playingPauseValid
         && m_isFrameSeekPending
         && m_activeSeekUiFrameNumber == 101
         && m_frameSeekPauseRequestCount == 1
-        && m_playbackState == QMediaPlayer::PausedState
+        && m_playbackState == PlaybackTypes::PausedState
         && m_isFrameSeekDecodePulse
         && m_isFrameSeekAudioSuppressed;
-    handlePlaybackStateChanged(QMediaPlayer::PlayingState);
+    handlePlaybackStateChanged(PlaybackTypes::PlayingState);
     const bool pulseStateHiddenValid =
-        m_playbackState == QMediaPlayer::PausedState;
+        m_playbackState == PlaybackTypes::PausedState;
     const bool audioStateUnchanged =
         m_volumeSlider->value() == volumeBeforePlayingSeek
         && m_muteButton->isChecked() == mutedBeforePlayingSeek;
     sendKey(m_nextFrameButton, QEvent::KeyRelease, Qt::Key_F);
     playingPauseValid = playingPauseValid
         && completeActiveSeek()
-        && m_playbackState == QMediaPlayer::PausedState;
+        && m_playbackState == PlaybackTypes::PausedState;
     const bool pulseAudioRestoredValid = !m_isFrameSeekDecodePulse
         && !m_isFrameSeekAudioSuppressed
         && m_volumeSlider->value() == volumeBeforePlayingSeek
@@ -6714,19 +9728,19 @@ void MainWindow::updatePlaybackControls()
     m_openButton->setEnabled(!isSequenceVideoActive && !isTranscodeActive);
     m_playButton->setEnabled(
         m_hasMedia
-        && m_playbackState != QMediaPlayer::PlayingState
-        && !m_isFrameSeekPending
+        && m_playbackState != PlaybackTypes::PlayingState
+        && (!m_isFrameSeekPending || m_playerController->supportsIndexedFrameLocation())
         && !isSequenceExportActive
         && !isSequenceVideoActive
         && !isTranscodeActive);
     m_pauseButton->setEnabled(
         m_hasMedia
-        && m_playbackState == QMediaPlayer::PlayingState
+        && m_playbackState == PlaybackTypes::PlayingState
         && !isSequenceVideoActive
         && !isTranscodeActive);
     m_stopButton->setEnabled(
         m_hasMedia
-        && m_playbackState != QMediaPlayer::StoppedState
+        && m_playbackState != PlaybackTypes::StoppedState
         && !isTranscodeActive);
     m_progressSlider->setEnabled(
         m_hasMedia
@@ -6747,6 +9761,7 @@ void MainWindow::updateTimeLabel(qint64 position)
 void MainWindow::setStatusText(const QString &statusText)
 {
     m_statusLabel->setText(statusText);
+    updatePlayerWaitNotice();
 }
 
 void MainWindow::logPlaybackDiagnostic(const QString &eventText) const
@@ -6801,7 +9816,7 @@ void MainWindow::recordPlaybackPositionTiming(qint64 position)
 
     const qint64 nowNs = m_playbackDiagnosticClock.nsecsElapsed();
     if (m_lastDiagnosticPositionNs >= 0
-        && m_playbackState == QMediaPlayer::PlayingState) {
+        && m_playbackState == PlaybackTypes::PlayingState) {
         const double intervalMs = static_cast<double>(
             nowNs - m_lastDiagnosticPositionNs) / 1000000.0;
         if (intervalMs > 250.0) {
@@ -6827,7 +9842,7 @@ void MainWindow::recordVideoFrameTiming()
 
     const qint64 nowNs = m_playbackDiagnosticClock.nsecsElapsed();
     if (m_lastDiagnosticVideoFrameNs >= 0
-        && m_playbackState == QMediaPlayer::PlayingState) {
+        && m_playbackState == PlaybackTypes::PlayingState) {
         const double intervalMs = static_cast<double>(
             nowNs - m_lastDiagnosticVideoFrameNs) / 1000000.0;
         if (intervalMs > 150.0) {

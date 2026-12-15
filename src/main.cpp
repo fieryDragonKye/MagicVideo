@@ -1,9 +1,13 @@
 #include <QApplication>
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QMutex>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <QTimer>
@@ -16,7 +20,81 @@
 #include "media/MediaProbeService.h"
 #include "ui/MainWindow.h"
 
-#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+namespace {
+class SessionLog
+{
+public:
+    void start()
+    {
+        const QString name = QStringLiteral("session-%1-%2.log")
+            .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz")))
+            .arg(QCoreApplication::applicationPid());
+        const QStringList directories{
+            QCoreApplication::applicationDirPath() + QStringLiteral("/logs"),
+            QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
+                + QStringLiteral("/logs")};
+        for (const QString &directory : directories) {
+            if (!QDir().mkpath(directory)) continue;
+            m_file.setFileName(QDir(directory).filePath(name));
+            if (m_file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::NewOnly)) break;
+        }
+        if (!m_file.isOpen()) {
+            qWarning("SESSION_LOG_UNAVAILABLE");
+            return;
+        }
+        s_active = this;
+        m_previous = qInstallMessageHandler(&SessionLog::write);
+        qInfo().noquote() << "SESSION_START exe=" << QCoreApplication::applicationFilePath()
+            << "qt=" << qVersion() << "log=" << m_file.fileName();
+    }
+
+    ~SessionLog()
+    {
+        if (s_active == this) {
+            qInfo("SESSION_END");
+            qInstallMessageHandler(m_previous);
+            s_active = nullptr;
+        }
+    }
+
+private:
+    static void write(QtMsgType type, const QMessageLogContext &context, const QString &message)
+    {
+        SessionLog *logger = s_active;
+        if (!logger) return;
+        const char *level = type == QtDebugMsg ? "DEBUG" : type == QtInfoMsg ? "INFO"
+            : type == QtWarningMsg ? "WARN" : type == QtCriticalMsg ? "ERROR" : "FATAL";
+        const QByteArray line = QStringLiteral("%1 [%2] %3\n")
+            .arg(QDateTime::currentDateTime().toString(Qt::ISODateWithMs),
+                 QString::fromLatin1(level), message.left(16384).simplified()).toUtf8();
+        {
+            QMutexLocker<QMutex> lock(&logger->m_mutex);
+            if (logger->m_file.size() < 4 * 1024 * 1024) {
+                logger->m_file.write(line);
+                logger->m_file.flush();
+            } else if (!logger->m_limitReached) {
+                logger->m_file.write("SESSION_LOG_SIZE_LIMIT_REACHED\n");
+                logger->m_file.flush();
+                logger->m_limitReached = true;
+            }
+        }
+        if (logger->m_previous) {
+            logger->m_previous(type, context, message);
+        } else {
+            std::fwrite(line.constData(), 1, static_cast<size_t>(line.size()), stderr);
+            std::fflush(stderr);
+        }
+    }
+
+    inline static SessionLog *s_active = nullptr;
+    QFile m_file;
+    QMutex m_mutex;
+    QtMessageHandler m_previous = nullptr;
+    bool m_limitReached = false;
+};
+}
+
+#if defined(VIDEOMAGIC_PLAYBACK_DIAGNOSTICS) && !defined(VIDEOMAGIC_USE_LIBMPV)
 #include <QAudioOutput>
 #include <QElapsedTimer>
 #include <QHBoxLayout>
@@ -31,37 +109,37 @@
 
 namespace
 {
-QString minimalPlaybackStateText(QMediaPlayer::PlaybackState state)
+QString minimalPlaybackStateText(PlaybackTypes::PlaybackState state)
 {
     switch (state) {
-    case QMediaPlayer::StoppedState:
+    case PlaybackTypes::StoppedState:
         return QStringLiteral("Stopped");
-    case QMediaPlayer::PlayingState:
+    case PlaybackTypes::PlayingState:
         return QStringLiteral("Playing");
-    case QMediaPlayer::PausedState:
+    case PlaybackTypes::PausedState:
         return QStringLiteral("Paused");
     }
     return QStringLiteral("Unknown");
 }
 
-QString minimalMediaStatusText(QMediaPlayer::MediaStatus status)
+QString minimalMediaStatusText(PlaybackTypes::MediaStatus status)
 {
     switch (status) {
-    case QMediaPlayer::NoMedia:
+    case PlaybackTypes::NoMedia:
         return QStringLiteral("NoMedia");
-    case QMediaPlayer::LoadingMedia:
+    case PlaybackTypes::LoadingMedia:
         return QStringLiteral("LoadingMedia");
-    case QMediaPlayer::LoadedMedia:
+    case PlaybackTypes::LoadedMedia:
         return QStringLiteral("LoadedMedia");
-    case QMediaPlayer::StalledMedia:
+    case PlaybackTypes::StalledMedia:
         return QStringLiteral("StalledMedia");
-    case QMediaPlayer::BufferingMedia:
+    case PlaybackTypes::BufferingMedia:
         return QStringLiteral("BufferingMedia");
-    case QMediaPlayer::BufferedMedia:
+    case PlaybackTypes::BufferedMedia:
         return QStringLiteral("BufferedMedia");
-    case QMediaPlayer::EndOfMedia:
+    case PlaybackTypes::EndOfMedia:
         return QStringLiteral("EndOfMedia");
-    case QMediaPlayer::InvalidMedia:
+    case PlaybackTypes::InvalidMedia:
         return QStringLiteral("InvalidMedia");
     }
     return QStringLiteral("Unknown");
@@ -115,7 +193,7 @@ int runMinimalPlayback(QApplication &application, const QString &videoPath)
     qint64 lastVideoFrameNs = -1;
     qint64 lastDisplayedSecond = -1;
     float lastLoggedBufferProgress = -1.0F;
-    QMediaPlayer::PlaybackState playbackState = QMediaPlayer::StoppedState;
+    PlaybackTypes::PlaybackState playbackState = PlaybackTypes::StoppedState;
 
     const auto logEvent = [&diagnosticClock](const QString &eventText) {
         const double elapsedMs = static_cast<double>(
@@ -129,34 +207,34 @@ int runMinimalPlayback(QApplication &application, const QString &videoPath)
     };
 
     QObject::connect(playButton, &QPushButton::clicked,
-                     player, &QMediaPlayer::play);
+                     player, &PlaybackTypes::play);
     QObject::connect(pauseButton, &QPushButton::clicked,
-                     player, &QMediaPlayer::pause);
-    QObject::connect(player, &QMediaPlayer::playbackStateChanged,
+                     player, &PlaybackTypes::pause);
+    QObject::connect(player, &PlaybackTypes::playbackStateChanged,
                      &window,
-                     [&](QMediaPlayer::PlaybackState state) {
+                     [&](PlaybackTypes::PlaybackState state) {
         playbackState = state;
-        if (state == QMediaPlayer::PlayingState) {
+        if (state == PlaybackTypes::PlayingState) {
             lastPositionSignalNs = -1;
             lastVideoFrameNs = -1;
         }
         logEvent(QStringLiteral("PLAYBACK_STATE state=%1")
                      .arg(minimalPlaybackStateText(state)));
     });
-    QObject::connect(player, &QMediaPlayer::mediaStatusChanged,
+    QObject::connect(player, &PlaybackTypes::mediaStatusChanged,
                      &window,
-                     [&](QMediaPlayer::MediaStatus status) {
+                     [&](PlaybackTypes::MediaStatus status) {
         logEvent(QStringLiteral("MEDIA_STATUS status=%1")
                      .arg(minimalMediaStatusText(status)));
     });
-    QObject::connect(player, &QMediaPlayer::errorOccurred,
+    QObject::connect(player, &PlaybackTypes::errorOccurred,
                      &window,
-                     [&](QMediaPlayer::Error error, const QString &message) {
+                     [&](PlaybackTypes::Error error, const QString &message) {
         logEvent(QStringLiteral("MEDIA_ERROR code=%1 message=%2")
                      .arg(static_cast<int>(error))
                      .arg(message));
     });
-    QObject::connect(player, &QMediaPlayer::bufferProgressChanged,
+    QObject::connect(player, &PlaybackTypes::bufferProgressChanged,
                      &window,
                      [&](float progress) {
         const float boundedProgress = qBound(0.0F, progress, 1.0F);
@@ -175,12 +253,12 @@ int runMinimalPlayback(QApplication &application, const QString &videoPath)
                          .arg(boundedProgress, 0, 'f', 2));
         }
     });
-    QObject::connect(player, &QMediaPlayer::positionChanged,
+    QObject::connect(player, &PlaybackTypes::positionChanged,
                      &window,
                      [&](qint64 position) {
         const qint64 nowNs = diagnosticClock.nsecsElapsed();
         if (lastPositionSignalNs >= 0
-            && playbackState == QMediaPlayer::PlayingState) {
+            && playbackState == PlaybackTypes::PlayingState) {
             const double intervalMs = static_cast<double>(
                 nowNs - lastPositionSignalNs) / 1000000.0;
             if (intervalMs > 250.0) {
@@ -204,7 +282,7 @@ int runMinimalPlayback(QApplication &application, const QString &videoPath)
                      [&]() {
         const qint64 nowNs = diagnosticClock.nsecsElapsed();
         if (lastVideoFrameNs >= 0
-            && playbackState == QMediaPlayer::PlayingState) {
+            && playbackState == PlaybackTypes::PlayingState) {
             const double intervalMs = static_cast<double>(
                 nowNs - lastVideoFrameNs) / 1000000.0;
             if (intervalMs > 150.0) {
@@ -220,7 +298,7 @@ int runMinimalPlayback(QApplication &application, const QString &videoPath)
                  .arg(videoFile.absoluteFilePath()));
     player->setSource(QUrl::fromLocalFile(videoFile.absoluteFilePath()));
     window.show();
-    QTimer::singleShot(0, player, &QMediaPlayer::play);
+    QTimer::singleShot(0, player, &PlaybackTypes::play);
     return application.exec();
 }
 }
@@ -733,20 +811,20 @@ int runFrameSeekVerification(QApplication &application,
     });
     QObject::connect(&playerController,
                      &VideoPlayerController::mediaStatusChanged,
-                     &application, [&](QMediaPlayer::MediaStatus status) {
-        if (status == QMediaPlayer::LoadedMedia
-            || status == QMediaPlayer::BufferingMedia
-            || status == QMediaPlayer::BufferedMedia) {
+                     &application, [&](PlaybackTypes::MediaStatus status) {
+        if (status == PlaybackTypes::LoadedMedia
+            || status == PlaybackTypes::BufferingMedia
+            || status == PlaybackTypes::BufferedMedia) {
             state.isMediaReady = true;
             startWhenReady();
-        } else if (status == QMediaPlayer::InvalidMedia) {
+        } else if (status == PlaybackTypes::InvalidMedia) {
             finishWithError(1, QStringLiteral("QMediaPlayer rejected the media."));
         }
     });
     QObject::connect(&playerController,
                      &VideoPlayerController::errorOccurred,
                      &application,
-                     [&](QMediaPlayer::Error, const QString &message) {
+                     [&](PlaybackTypes::Error, const QString &message) {
         finishWithError(1, message.isEmpty()
                                ? QStringLiteral("QMediaPlayer reported an error.")
                                : message);
@@ -1844,10 +1922,12 @@ int runVideoTranscodeVerification(
 
 int main(int argc, char *argv[])
 {
+    SessionLog sessionLog;
     QApplication application(argc, argv);
+    sessionLog.start();
     const QStringList arguments = application.arguments();
 
-#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+#if defined(VIDEOMAGIC_PLAYBACK_DIAGNOSTICS) && !defined(VIDEOMAGIC_USE_LIBMPV)
     const int minimalPlaybackIndex = arguments.indexOf(
         QStringLiteral("--minimal-playback"));
     if (minimalPlaybackIndex >= 0) {

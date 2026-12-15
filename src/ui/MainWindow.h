@@ -6,11 +6,15 @@
 
 #include <QElapsedTimer>
 #include <QIcon>
+#include <QJsonObject>
 #include <QMainWindow>
-#include <QMediaPlayer>
+#include <QPoint>
+#include "player/PlaybackTypes.h"
 #include <QString>
 
 class QFrame;
+class QFileDialog;
+template<typename Result> class QFutureWatcher;
 class QComboBox;
 class QDoubleSpinBox;
 class QEvent;
@@ -23,6 +27,7 @@ class QPushButton;
 class QScrollArea;
 class QSize;
 class QSlider;
+class QSplitter;
 class QTimer;
 class QVideoFrame;
 class QVideoSink;
@@ -33,6 +38,7 @@ class FrameSequenceExportService;
 class FrameSequenceVideoService;
 class FrameIndexService;
 class MediaProbeService;
+class PixelPointDialog;
 class VideoPlayerController;
 
 class MainWindow final : public QMainWindow
@@ -73,13 +79,15 @@ private slots:
     void handleProgressPressed();
     void handleProgressMoved(int value);
     void handleProgressReleased();
+#ifndef VIDEOMAGIC_USE_LIBMPV
     void handleVideoFrameChanged(const QVideoFrame &frame);
+#endif
     void handlePositionChanged(qint64 position);
     void handleDurationChanged(qint64 duration);
-    void handlePlaybackStateChanged(QMediaPlayer::PlaybackState state);
-    void handleMediaStatusChanged(QMediaPlayer::MediaStatus status);
+    void handlePlaybackStateChanged(PlaybackTypes::PlaybackState state);
+    void handleMediaStatusChanged(PlaybackTypes::MediaStatus status);
     void handleBufferProgressChanged(float progress);
-    void handleMediaError(QMediaPlayer::Error error, const QString &errorMessage);
+    void handleMediaError(PlaybackTypes::Error error, const QString &errorMessage);
     void handleProbeStarted(const QString &videoPath);
     void handleProbeSucceeded(const MediaInfo &mediaInfo);
     void handleProbeFailed(const QString &videoPath, const QString &message);
@@ -165,6 +173,9 @@ private:
     };
 
     bool event(QEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
+    void handleVideoDrop(QDropEvent *event, bool openFile);
     bool eventFilter(QObject *watched, QEvent *event) override;
     static QString formatTime(qint64 milliseconds);
     static QString formatFps(double fps);
@@ -183,6 +194,12 @@ private:
                              const QString &message);
 
     void setupUi();
+    void setFocusPlayback(bool enabled);
+    void trackPlayerCursor(const QPoint &position);
+    void togglePlaybackFullScreen();
+    void setPlayerControlsVisible(bool visible);
+    void updatePlayerWaitNotice();
+    void wakePlayerControls();
     QFrame *createHeader(QWidget *parentWidget);
     QFrame *createVideoPanel(QWidget *parentWidget);
     QScrollArea *createSidePanel(QWidget *parentWidget);
@@ -215,6 +232,18 @@ private:
     void setupFrameStepKeyVerification();
     void setupFrameDeliveryVerification();
     void setupPlaybackDiagnostics();
+    void setupBasicPlaybackVerification();
+    void setupIndexedLocationVerification();
+    void setupIndexedPngExport();
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    void setupPixelPointTool();
+    void openPixelPointTool();
+#endif
+    void exportIndexedPng();
+    bool startIndexedPng(const QString &outputPath, const QJsonObject &expected,
+                         bool replaceAllowed);
+    void cancelIndexedPng();
+    void finishIndexedPng();
     void installFrameStepEventFilters();
     bool loadStyleSheet();
     QIcon loadIcon(const QString &resourcePath) const;
@@ -255,8 +284,13 @@ private:
     QString totalFrameText() const;
     qint64 currentInternalFrameIndex() const;
     qint64 frameSeekReferenceInternalIndex() const;
+    void restorePausedSourceFrame();
+    bool canRequestPreviewPng() const;
+    bool canPrepareFrameStep() const;
+    void requestFrameStep(FrameStepDirection direction);
+    void resumePendingFrameStep();
     bool stepFrameByDirection(FrameStepDirection direction);
-    void seekToUiFrame(qint64 uiFrameNumber);
+    void seekToUiFrame(qint64 uiFrameNumber, bool keepFrameStepKeys = false);
     void performFrameSeek(qint64 uiFrameNumber);
     void tryFinishFrameSeekRequest();
     void finishFrameSeekRequest();
@@ -368,7 +402,43 @@ private:
     QTimer *m_frameStepHoldTimer = nullptr;
     QVideoSink *m_connectedVideoSink = nullptr;
     QMetaObject::Connection m_videoFrameConnection;
-    QVideoWidget *m_videoWidget = nullptr;
+    QWidget *m_videoWidget = nullptr;
+    QFrame *m_videoPanel = nullptr;
+    QWidget *m_playerStage = nullptr;
+    QGridLayout *m_playerGrid = nullptr;
+    QFrame *m_videoFrame = nullptr;
+    QFrame *m_playerHeader = nullptr;
+    QFrame *m_playerControls = nullptr;
+    QLabel *m_playerTitle = nullptr;
+    QLabel *m_playerWaitNotice = nullptr;
+    QTimer *m_playerHideTimer = nullptr;
+    QElapsedTimer m_playerControlsIdleClock;
+    QElapsedTimer m_playerWaitClock;
+    qint64 m_playerSourceIndexFrames = 0;
+    QPoint m_playerCursorPosition;
+    QPushButton *m_playerOpenButton = nullptr;
+    bool m_playerControlsVisible = true;
+    bool m_isChoosingVideo = false;
+#ifdef VIDEOMAGIC_PLAYBACK_DIAGNOSTICS
+    bool m_isolatingVisualInput = false;
+#endif
+    QFrame *m_headerFrame = nullptr;
+    QSplitter *m_contentSplitter = nullptr;
+    QScrollArea *m_toolsPanel = nullptr;
+    QWidget *m_pathArea = nullptr;
+    QPushButton *m_focusPlaybackButton = nullptr;
+    QPushButton *m_playbackFullScreenButton = nullptr;
+    QPushButton *m_playerPngButton = nullptr;
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    QPushButton *m_pixelPointButton = nullptr;
+#endif
+    QList<int> m_toolSplitterSizes;
+    QByteArray m_beforeFullScreenGeometry;
+    Qt::WindowStates m_beforeFullScreenState;
+    bool m_isFocusPlayback = false;
+    bool m_focusBeforeFullScreen = false;
+    bool m_changingDisplayMode = false;
+    FrameStepDirection m_pendingPausedStep = FrameStepDirection::None;
     QPushButton *m_openButton = nullptr;
     QPushButton *m_playButton = nullptr;
     QPushButton *m_pauseButton = nullptr;
@@ -456,8 +526,8 @@ private:
     VideoTranscodeRequest m_activeTranscodeRequest;
     MediaInfo m_mediaInfo;
     FrameIndex m_frameIndex;
-    QMediaPlayer::PlaybackState m_playbackState = QMediaPlayer::StoppedState;
-    QMediaPlayer::MediaStatus m_mediaStatus = QMediaPlayer::NoMedia;
+    PlaybackTypes::PlaybackState m_playbackState = PlaybackTypes::StoppedState;
+    PlaybackTypes::MediaStatus m_mediaStatus = PlaybackTypes::NoMedia;
     qint64 m_position = 0;
     qint64 m_duration = 0;
     qint64 m_lastIndexProgress = 0;
@@ -469,6 +539,21 @@ private:
     VideoFrameTimestampOrigin m_videoFrameTimestampOrigin =
         VideoFrameTimestampOrigin::Unknown;
     quint64 m_mediaGeneration = 0;
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+    QFileDialog *m_pngDialog = nullptr;
+    PixelPointDialog *m_pixelPointDialog = nullptr;
+    quint64 m_pixelPointTicket = 0;
+    quint64 m_pausedRestoreGenerationAfterCapture = 0;
+    QSize m_pixelPointSourceSize;
+    QFutureWatcher<QByteArray> *m_pngEncoder = nullptr;
+    QJsonObject m_pngExpected;
+    quint64 m_pngEpoch = 0;
+    quint64 m_pngEncodeEpoch = 0;
+    quint64 m_pngMediaGeneration = 0;
+    quint64 m_pngTicket = 0;
+    bool m_pngEncoding = false;
+    bool m_pngReplaceAllowed = false;
+#endif
     quint64 m_activeSeekMediaGeneration = 0;
     quint64 m_videoFrameSerial = 0;
     quint64 m_nextFrameSeekRequestId = 0;
@@ -492,6 +577,8 @@ private:
     qint64 m_indexedFileSize = -1;
     qint64 m_indexedFileLastModifiedMs = -1;
     bool m_isSeeking = false;
+    bool m_isTimePreview = false;
+    bool m_pendingPreviewPng = false;
     bool m_isFrameSeekPending = false;
     bool m_isFrameSeekDecodePulse = false;
     bool m_isFrameSeekAudioSuppressed = false;
