@@ -28,7 +28,12 @@ constexpr qint64 kSourceCacheMaximumBytes = 24000100;
 
 bool verifyIndexedRuntime(QByteArray *cacheEngine)
 {
+#ifdef VIDEOMAGIC_PORTABLE
+    const QFileInfo manifestInfo(QCoreApplication::applicationDirPath()
+        + QStringLiteral("/runtime-manifest.json"));
+#else
     const QFileInfo manifestInfo(QString::fromUtf8(VIDEOMAGIC_MPV_RUNTIME_MANIFEST));
+#endif
     QFile manifestFile(manifestInfo.absoluteFilePath());
     if (!manifestFile.open(QIODevice::ReadOnly)) {
         return false;

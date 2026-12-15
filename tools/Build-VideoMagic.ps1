@@ -1,10 +1,11 @@
 [CmdletBinding()]
-param([string]$QtRoot = 'E:\Qt')
+param([string]$QtRoot = 'E:\Qt', [switch]$Portable)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root 'builds\local-release'
+if ($Portable) { $build = Join-Path $root 'builds\portable-release' }
 $app = Join-Path $root 'dist\VideoMagic'
 $engine = Join-Path $root 'third_party\libmpv\indexed'
 $qt = Join-Path $QtRoot '6.11.1\mingw_64'
@@ -34,6 +35,7 @@ $options = @('-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_CXX_COMPILER:FILEPATH=$compi
     "-DVIDEOMAGIC_MPV_RUNTIME_MANIFEST:FILEPATH=$manifest", '-DVIDEOMAGIC_USE_LIBMPV=ON',
     '-DVIDEOMAGIC_LIBMPV_INDEXED=ON', '-DVIDEOMAGIC_DARK_TITLE_BAR=ON',
     '-DVIDEOMAGIC_ENABLE_PLAYBACK_DIAGNOSTICS=OFF', '-DVIDEOMAGIC_BUILD_PLAYBACK_TESTS=OFF')
+$options += "-DVIDEOMAGIC_PORTABLE:BOOL=$([int]$Portable.IsPresent)"
 $oldPath = $env:Path
 try {
     $env:Path = "$compiler;$qt\bin;$env:SystemRoot\System32;$env:SystemRoot"
@@ -44,6 +46,8 @@ try {
 } finally {
     $env:Path = $oldPath
 }
+
+if ($Portable) { return }
 
 # Keep objects and CMake state out of the launch directory.
 [void](New-Item -ItemType Directory -Force -Path "$app\tools\ffmpeg\bin")

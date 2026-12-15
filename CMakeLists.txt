@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.21)
 
 project(VideoMagic VERSION 0.1.0 LANGUAGES CXX)
 
+option(VIDEOMAGIC_PORTABLE "Use the runtime manifest next to the executable" OFF)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -123,8 +125,17 @@ if(VIDEOMAGIC_USE_LIBMPV)
         endif()
         target_compile_definitions(VideoMagicMpv INTERFACE
             VIDEOMAGIC_LIBMPV_INDEXED
-            VIDEOMAGIC_MPV_RUNTIME_MANIFEST="${VIDEOMAGIC_MPV_RUNTIME_MANIFEST}"
             WIN32_LEAN_AND_MEAN NOMINMAX)
+        if(VIDEOMAGIC_PORTABLE)
+            target_compile_definitions(VideoMagicMpv INTERFACE VIDEOMAGIC_PORTABLE)
+            add_executable(VideoMagicLauncher WIN32 tools/PortableLauncher.cpp)
+            set_target_properties(VideoMagicLauncher PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+            target_link_options(VideoMagicLauncher PRIVATE -municode -static)
+            add_dependencies(VideoMagic VideoMagicLauncher)
+        else()
+            target_compile_definitions(VideoMagicMpv INTERFACE
+                VIDEOMAGIC_MPV_RUNTIME_MANIFEST="${VIDEOMAGIC_MPV_RUNTIME_MANIFEST}")
+        endif()
         target_link_libraries(VideoMagicMpv INTERFACE psapi)
     endif()
     target_sources(VideoMagic PRIVATE
