@@ -286,7 +286,7 @@ void PixelPointDialogTest::nativeTitleBarStaysDark()
         return QColor(GetRValue(pixel), GetGValue(pixel), GetBValue(pixel));
     };
 
-    const QColor charcoal(QStringLiteral("#18191b"));
+    const QColor charcoal(QStringLiteral("#08172e"));
     const LONG_PTR windowedStyle = style();
     QVERIFY((windowedStyle & WS_CAPTION) == WS_CAPTION);
     QVERIFY(raiseForCapture());

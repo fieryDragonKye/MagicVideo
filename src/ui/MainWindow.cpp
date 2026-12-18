@@ -1,4 +1,6 @@
 #include "ui/MainWindow.h"
+#include "ui/AuroraBackground.h"
+#include "ui/AuroraControls.h"
 
 #include "export/FrameExportService.h"
 #include "export/FrameSequenceExportService.h"
@@ -12,6 +14,7 @@
 #if defined(VIDEOMAGIC_PLAYBACK_DIAGNOSTICS) && defined(VIDEOMAGIC_LIBMPV_INDEXED)
 #include "player/MpvPlaybackBackend.h"
 #include <QGraphicsView>
+#include <QMap>
 #include <QToolButton>
 #endif
 
@@ -30,6 +33,7 @@
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEvent>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -117,7 +121,7 @@ QIcon displayModeIcon(const QWidget *widget, QStyle::StandardPixmap icon)
     QPixmap pixels = widget->style()->standardIcon(icon).pixmap(18, 18);
     QPainter painter(&pixels);
     painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
-    painter.fillRect(pixels.rect(), QColor(QStringLiteral("#e8c879")));
+    painter.fillRect(pixels.rect(), QColor(QStringLiteral("#85efff")));
     painter.end();
     return QIcon(pixels);
 }
@@ -210,6 +214,16 @@ MainWindow::MainWindow(QWidget *parent)
             &QTimer::timeout,
             this,
             &MainWindow::handleFrameStepHoldTimeout);
+    m_stepPresentationTimer = new QTimer(this);
+    m_stepPresentationTimer->setSingleShot(true);
+    m_stepPresentationTimer->setTimerType(Qt::PreciseTimer);
+    connect(m_stepPresentationTimer, &QTimer::timeout, this, [this] {
+        if (!m_stepPresentationActive || !m_isFrameSeekPending) return;
+        setStatusText(m_playerSourceIndexFrames > 0
+            ? tr("等待第%1帧：播放器已索引%2 / %3")
+                .arg(m_activeSeekUiFrameNumber).arg(m_playerSourceIndexFrames).arg(totalFrameText())
+            : tr("正在确认第%1帧").arg(m_activeSeekUiFrameNumber));
+    });
     setupUi();
     setAcceptDrops(true);
     m_videoWidget->setAcceptDrops(true);
@@ -315,6 +329,18 @@ bool MainWindow::event(QEvent *event)
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
+    if (event->type() == QEvent::Paint && !m_stepButtonImages.isEmpty()) {
+        auto *widget = qobject_cast<QWidget *>(watched);
+        const auto image = m_stepButtonImages.constFind(widget);
+        if (image != m_stepButtonImages.cend() && !widget->isEnabled()
+            && image->geometry == widget->geometry()
+            && image->surface.devicePixelRatio() == widget->devicePixelRatioF()
+            && image->surface.deviceIndependentSize().toSize() == widget->parentWidget()->size()) {
+            QPainter painter(widget);
+            painter.drawPixmap(-widget->pos(), image->surface);
+            return true;
+        }
+    }
     // Native video surfaces and editable children can receive drops before the main window.
     if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove
         || event->type() == QEvent::Drop) {
@@ -1260,6 +1286,10 @@ void MainWindow::handleProgressReleased()
 
 void MainWindow::handlePositionChanged(qint64 position)
 {
+    // Indexed seeks publish intermediate decoder positions, including late ones.
+    if (m_stepPresentationActive || (m_isFrameSeekPending && m_playerController->supportsIndexedFrameLocation())
+        || (m_useConfirmedPosition && !m_isTimePreview && !m_isSeeking
+            && m_playbackState == PlaybackTypes::PausedState)) return;
     m_position = qMax<qint64>(0, position);
     recordPlaybackPositionTiming(m_position);
     if (m_isSeeking) {
@@ -2559,11 +2589,12 @@ void MainWindow::logTaskError(const QString &taskName,
 
 void MainWindow::setupUi()
 {
-    setWindowTitle(tr("视频播放与转码工具 - VideoMagic"));
+    setWindowTitle(QStringLiteral("VideoMagic · Aurora"));
+    setWindowIcon(QIcon(QStringLiteral(":/icons/aurora.svg")));
     setMinimumSize(920, 600);
     resize(1320, 820);
 
-    auto *centralWidget = new QWidget(this);
+    auto *centralWidget = new AuroraBackground(this);
     centralWidget->setObjectName(QStringLiteral("centralWidget"));
     auto *rootLayout = new QVBoxLayout(centralWidget);
     rootLayout->setContentsMargins(12, 12, 12, 12);
@@ -2577,11 +2608,11 @@ void MainWindow::setupUi()
     m_contentSplitter->addWidget(m_toolsPanel);
     m_contentSplitter->setStretchFactor(0, 3);
     m_contentSplitter->setStretchFactor(1, 1);
-    m_contentSplitter->setSizes({880, 360});
+    m_contentSplitter->setSizes({950, 330});
 
     m_headerFrame = createHeader(centralWidget);
-    rootLayout->addWidget(m_headerFrame);
     rootLayout->addWidget(m_contentSplitter, 1);
+    rootLayout->addWidget(m_headerFrame);
 
     setCentralWidget(centralWidget);
     QTimer::singleShot(0, this, [this] {
@@ -2610,7 +2641,11 @@ void MainWindow::setFocusPlayback(bool enabled)
     m_toolsPanel->setVisible(!enabled);
     m_pathArea->setVisible(!enabled);
     m_frameIndexStatusLabel->setVisible(!enabled);
-    m_playerPngButton->setVisible(enabled);
+    const int inset = enabled ? 16 : 0;
+    m_headerDock->setContentsMargins(inset, inset, inset, 0);
+    m_transportDock->setContentsMargins(inset, 0, inset, inset);
+    m_headerDock->setAlignment(m_playerHeader, enabled ? Qt::AlignRight : Qt::Alignment());
+    m_playerControls->setMaximumWidth(enabled ? 1040 : QWIDGETSIZE_MAX);
     m_playerTitle->setVisible(!enabled);
     centralWidget()->layout()->setContentsMargins(enabled ? 0 : 12, enabled ? 0 : 12,
         enabled ? 0 : 12, enabled ? 0 : 12);
@@ -2764,23 +2799,13 @@ QFrame *MainWindow::createHeader(QWidget *parentWidget)
     auto *headerFrame = new QFrame(parentWidget);
     headerFrame->setObjectName(QStringLiteral("headerFrame"));
     auto *headerLayout = new QHBoxLayout(headerFrame);
-    auto *titleLayout = new QVBoxLayout;
-    headerLayout->setContentsMargins(16, 10, 16, 10);
-
-    auto *titleLabel = new QLabel(tr("视频播放与转码工具"), headerFrame);
-    titleLabel->setObjectName(QStringLiteral("titleLabel"));
-    auto *subtitleLabel = new QLabel(
-        tr("本地视频播放 · 逐帧时间索引与定位"), headerFrame);
-    subtitleLabel->setObjectName(QStringLiteral("subtitleLabel"));
-    auto *stageLabel = new QLabel(tr("阶段 6B"), headerFrame);
-    stageLabel->setObjectName(QStringLiteral("headerBadge"));
-
-    titleLayout->addWidget(titleLabel);
-    titleLayout->addWidget(subtitleLabel);
-    headerLayout->addLayout(titleLayout);
-    headerLayout->addStretch();
-    headerLayout->addWidget(stageLabel, 0, Qt::AlignVCenter);
-
+    headerLayout->setContentsMargins(8, 1, 8, 1);
+    headerLayout->setSpacing(18);
+    auto *shortcuts = new QLabel(tr("D / F  逐帧     空格  播放 / 暂停     F11  全屏"), headerFrame);
+    shortcuts->setProperty("role", QStringLiteral("muted"));
+    headerLayout->addWidget(shortcuts);
+    m_frameIndexStatusLabel->setAlignment(Qt::AlignVCenter | Qt::AlignRight);
+    headerLayout->addWidget(m_frameIndexStatusLabel, 1);
     return headerFrame;
 }
 
@@ -2801,17 +2826,16 @@ QFrame *MainWindow::createVideoPanel(QWidget *parentWidget)
     m_playerGrid->setContentsMargins(0, 0, 0, 0);
     m_playerGrid->setSpacing(0);
     panelLayout->addWidget(m_playerStage, 1);
-    m_playerHeader = new QFrame(m_playerStage);
+    m_playerHeader = new AuroraPanel(m_playerStage);
     m_playerHeader->setObjectName(QStringLiteral("playerHeader"));
     m_playerHeader->setAttribute(Qt::WA_NativeWindow);
-    m_playerHeader->setStyleSheet(QStringLiteral("QFrame#playerHeader {background:#101112;border:0;border-radius:0;}"));
-    auto *titleLabel = new QLabel(tr("播放预览"), m_playerHeader);
+    auto *titleLabel = new QLabel(QStringLiteral("VideoMagic"), m_playerHeader);
     m_playerTitle = titleLabel;
     titleLabel->setProperty("role", QStringLiteral("sectionTitle"));
     auto *titleLayout = new QHBoxLayout(m_playerHeader);
     titleLayout->setContentsMargins(10, 6, 10, 6);
     titleLayout->addWidget(titleLabel);
-    titleLayout->addStretch();
+    titleLabel->setObjectName(QStringLiteral("titleLabel"));
     m_playerOpenButton = new QPushButton(m_playerHeader);
     m_playerOpenButton->setObjectName(QStringLiteral("playerOpenButton"));
     m_playerOpenButton->setFixedWidth(48);
@@ -2819,7 +2843,6 @@ QFrame *MainWindow::createVideoPanel(QWidget *parentWidget)
     m_playerOpenButton->setToolTip(tr("选择视频（Ctrl+O）"));
     m_playerOpenButton->setAccessibleName(tr("选择视频"));
     titleLayout->addWidget(m_playerOpenButton);
-    connect(m_playerOpenButton, &QPushButton::clicked, this, &MainWindow::openVideo);
     m_focusPlaybackButton = new QPushButton(tr("专注播放"), videoPanel);
     m_focusPlaybackButton->setObjectName(QStringLiteral("focusPlaybackButton"));
     m_focusPlaybackButton->setCheckable(true);
@@ -2836,11 +2859,13 @@ QFrame *MainWindow::createVideoPanel(QWidget *parentWidget)
     titleLayout->addWidget(m_playbackFullScreenButton);
     connect(m_focusPlaybackButton, &QPushButton::toggled, this, &MainWindow::setFocusPlayback);
     connect(m_playbackFullScreenButton, &QPushButton::clicked, this, &MainWindow::togglePlaybackFullScreen);
-    m_playerGrid->addWidget(m_playerHeader, 0, 0, Qt::AlignTop);
-    m_playerControls = new QFrame(m_playerStage);
+    m_headerDock = new QHBoxLayout;
+    m_headerDock->setContentsMargins(0, 0, 0, 0);
+    m_headerDock->addWidget(m_playerHeader);
+    m_playerGrid->addLayout(m_headerDock, 0, 0, Qt::AlignTop);
+    m_playerControls = new AuroraPanel(m_playerStage);
     m_playerControls->setObjectName(QStringLiteral("playerControls"));
     m_playerControls->setAttribute(Qt::WA_NativeWindow);
-    m_playerControls->setStyleSheet(QStringLiteral("QFrame#playerControls {background:#101112;border:0;border-radius:0;}"));
     auto *controlsLayout = new QVBoxLayout(m_playerControls);
     controlsLayout->setContentsMargins(10, 6, 10, 8);
     controlsLayout->setSpacing(6);
@@ -2848,7 +2873,13 @@ QFrame *MainWindow::createVideoPanel(QWidget *parentWidget)
     setupControlArea(m_playerControls, controlsLayout);
     setupFrameControlArea(m_playerControls, controlsLayout);
     setupPathArea(m_playerControls, controlsLayout);
-    m_playerGrid->addWidget(m_playerControls, 2, 0, Qt::AlignBottom);
+    titleLayout->insertWidget(1, m_pathArea, 1);
+    m_transportDock = new QHBoxLayout;
+    m_transportDock->setContentsMargins(0, 0, 0, 0);
+    m_transportDock->addStretch();
+    m_transportDock->addWidget(m_playerControls, 1);
+    m_transportDock->addStretch();
+    m_playerGrid->addLayout(m_transportDock, 2, 0, Qt::AlignBottom);
     m_playerGrid->setRowStretch(1, 1);
     m_playerWaitNotice = new QLabel(m_playerStage);
     m_playerWaitNotice->setObjectName(QStringLiteral("playerWaitNotice"));
@@ -2857,9 +2888,6 @@ QFrame *MainWindow::createVideoPanel(QWidget *parentWidget)
     m_playerWaitNotice->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_playerWaitNotice->setTextFormat(Qt::PlainText);
     m_playerWaitNotice->setWordWrap(true);
-    m_playerWaitNotice->setStyleSheet(QStringLiteral(
-        "QLabel#playerWaitNotice { background:#101112; color:#f4ead6; "
-        "border:1px solid #5a4628; border-radius:6px; padding:6px 10px; }"));
     m_playerWaitNotice->move(12, 12);
     m_playerWaitNotice->hide();
     m_playerHideTimer = new QTimer(this);
@@ -2896,12 +2924,32 @@ QScrollArea *MainWindow::createSidePanel(QWidget *parentWidget)
     auto *sideContent = new QWidget(scrollArea);
     sideContent->setObjectName(QStringLiteral("sidePanelContent"));
     auto *sideLayout = new QVBoxLayout(sideContent);
-    sideLayout->setContentsMargins(4, 0, 4, 0);
-    sideLayout->setSpacing(10);
-    sideLayout->addWidget(createInfoCard(sideContent));
-    sideLayout->addWidget(createTranscodeCard(sideContent));
-    sideLayout->addWidget(createExportCard(sideContent));
-    sideLayout->addWidget(createFrameSequenceVideoCard(sideContent));
+    sideLayout->setContentsMargins(6, 6, 6, 6);
+    sideLayout->setVerticalSizeConstraint(QLayout::SetMinimumSize);
+    sideLayout->setSpacing(2);
+    const auto addSection = [&](QFrame *card, const QString &name, const QString &title,
+                                const QString &icon, bool expanded) {
+        auto *header = new AuroraSection(loadIcon(icon), title, card, expanded);
+        header->setObjectName(name);
+        connect(header, &QPushButton::clicked, scrollArea, [header, scrollArea](bool open) {
+            if (!open) return;
+            QTimer::singleShot(0, header, [header, scrollArea] {
+                if (header->isChecked() && header->isVisible() && !QApplication::activePopupWidget())
+                    scrollArea->verticalScrollBar()->setValue(header->y() - 6);
+            });
+        });
+        sideLayout->addWidget(header);
+        sideLayout->addWidget(card);
+        return header;
+    };
+    addSection(createInfoCard(sideContent), QStringLiteral("infoSection"), tr("视频信息"),
+               QStringLiteral(":/icons/info.svg"), true);
+    m_transcodeSection = addSection(createTranscodeCard(sideContent), QStringLiteral("transcodeSection"),
+        tr("视频转码"), QStringLiteral(":/icons/convert.svg"), false);
+    m_exportSection = addSection(createExportCard(sideContent), QStringLiteral("exportSection"),
+        tr("帧导出"), QStringLiteral(":/icons/export.svg"), false);
+    m_sequenceSection = addSection(createFrameSequenceVideoCard(sideContent), QStringLiteral("sequenceSection"),
+        tr("图片序列合成视频"), QStringLiteral(":/icons/convert.svg"), false);
     sideLayout->addStretch();
 
     scrollArea->setWidget(sideContent);
@@ -2916,29 +2964,46 @@ QFrame *MainWindow::createInfoCard(QWidget *parentWidget)
     auto *infoLayout = new QGridLayout;
     cardLayout->setContentsMargins(12, 12, 12, 12);
     cardLayout->setSpacing(10);
-    cardLayout->addWidget(
-        createCardHeader(tr("视频信息"),
-                         QStringLiteral(":/icons/info.svg"),
-                         tr("已启用"),
-                         card));
-
-    m_containerFormatLabel = addInfoRow(infoLayout, 0, tr("文件格式"), card);
-    m_videoCodecLabel = addInfoRow(infoLayout, 1, tr("视频编码"), card);
-    m_audioCodecLabel = addInfoRow(infoLayout, 2, tr("音频编码"), card);
-    m_resolutionLabel = addInfoRow(infoLayout, 3, tr("分辨率"), card);
-    m_averageFpsLabel = addInfoRow(infoLayout, 4, tr("平均 FPS"), card);
-    m_referenceFpsLabel = addInfoRow(infoLayout, 5, tr("参考帧率"), card);
-    m_mediaDurationLabel = addInfoRow(infoLayout, 6, tr("时长"), card);
-    m_overallBitRateLabel = addInfoRow(infoLayout, 7, tr("总体码率"), card);
-    m_videoBitRateLabel = addInfoRow(infoLayout, 8, tr("视频码率"), card);
-    m_audioBitRateLabel = addInfoRow(infoLayout, 9, tr("音频码率"), card);
-    m_frameCountLabel = addInfoRow(infoLayout, 10, tr("总帧数"), card);
+    const auto metric = [card, infoLayout](int row, int column, const QString &title) {
+        auto *label = new QLabel(title, card);
+        label->setProperty("role", QStringLiteral("muted"));
+        auto *value = new QLabel(QStringLiteral("—"), card);
+        value->setProperty("role", QStringLiteral("metric"));
+        value->setTextFormat(Qt::PlainText);
+        value->setWordWrap(true);
+        value->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        infoLayout->addWidget(label, row * 2, column);
+        infoLayout->addWidget(value, row * 2 + 1, column, Qt::AlignTop);
+        return value;
+    };
+    infoLayout->setColumnStretch(0, 1);
     infoLayout->setColumnStretch(1, 1);
+    infoLayout->setHorizontalSpacing(12);
+    infoLayout->setVerticalSpacing(5);
+    m_resolutionLabel = metric(0, 0, tr("分辨率"));
+    m_averageFpsLabel = metric(0, 1, tr("平均 FPS"));
+    m_videoCodecLabel = metric(1, 0, tr("视频编码"));
+    m_frameCountLabel = metric(1, 1, tr("总帧数"));
+    cardLayout->addLayout(infoLayout);
 
+    auto *details = new QWidget(card);
+    auto *fields = new QGridLayout(details);
+    fields->setContentsMargins(0, 0, 0, 0);
+    fields->setColumnStretch(1, 1);
+    m_containerFormatLabel = addInfoRow(fields, 0, tr("文件格式"), details);
+    m_audioCodecLabel = addInfoRow(fields, 1, tr("音频编码"), details);
+    m_referenceFpsLabel = addInfoRow(fields, 2, tr("参考帧率"), details);
+    m_mediaDurationLabel = addInfoRow(fields, 3, tr("时长"), details);
+    m_overallBitRateLabel = addInfoRow(fields, 4, tr("总体码率"), details);
+    m_videoBitRateLabel = addInfoRow(fields, 5, tr("视频码率"), details);
+    m_audioBitRateLabel = addInfoRow(fields, 6, tr("音频码率"), details);
+    auto *toggle = new AuroraSection(QIcon(), tr("更多参数"), details, false);
+    toggle->setObjectName(QStringLiteral("mediaDetails"));
+    cardLayout->addWidget(toggle);
+    cardLayout->addWidget(details);
     m_mediaInfoStatusLabel = new QLabel(tr("尚未读取媒体信息"), card);
     m_mediaInfoStatusLabel->setProperty("role", QStringLiteral("muted"));
     m_mediaInfoStatusLabel->setWordWrap(true);
-    cardLayout->addLayout(infoLayout);
     cardLayout->addWidget(m_mediaInfoStatusLabel);
     return card;
 }
@@ -2952,11 +3017,9 @@ QFrame *MainWindow::createTranscodeCard(QWidget *parentWidget)
     auto *formLayout = new QFormLayout;
     cardLayout->setContentsMargins(12, 12, 12, 12);
     cardLayout->setSpacing(10);
-    cardLayout->addWidget(
-        createCardHeader(tr("转码设置"),
-                         QStringLiteral(":/icons/convert.svg"),
-                         tr("H.264 / AAC"),
-                         card));
+    formLayout->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    formLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    cardLayout->setSpacing(7);
 
     m_transcodeInputEdit = new QLineEdit(card);
     m_transcodeInputEdit->setObjectName(
@@ -3107,11 +3170,6 @@ QFrame *MainWindow::createExportCard(QWidget *parentWidget)
     auto *cardLayout = new QVBoxLayout(card);
     cardLayout->setContentsMargins(12, 12, 12, 12);
     cardLayout->setSpacing(10);
-    cardLayout->addWidget(
-        createCardHeader(tr("帧导出"),
-                         QStringLiteral(":/icons/export.svg"),
-                         tr("单帧与连续帧"),
-                         card));
 
     setupSingleFrameExportArea(card, cardLayout);
 
@@ -3132,11 +3190,6 @@ QFrame *MainWindow::createFrameSequenceVideoCard(QWidget *parentWidget)
     auto *cardLayout = new QVBoxLayout(card);
     cardLayout->setContentsMargins(12, 12, 12, 12);
     cardLayout->setSpacing(10);
-    cardLayout->addWidget(
-        createCardHeader(tr("图片序列合成视频"),
-                         QStringLiteral(":/icons/convert.svg"),
-                         tr("无声 MP4"),
-                         card));
 
     auto *directoryLayout = new QHBoxLayout;
     m_sequenceVideoDirectoryEdit = new QLineEdit(card);
@@ -3305,6 +3358,7 @@ void MainWindow::setupFrameSequenceExportArea(QWidget *parentWidget,
     m_exportRangeButton = new QPushButton(tr("导出区间"), parentWidget);
     m_exportRangeButton->setProperty("primary", true);
     m_exportAllButton = new QPushButton(tr("导出全部"), parentWidget);
+    m_exportAllButton->setObjectName(QStringLiteral("exportAllButton"));
     m_cancelSequenceExportButton = new QPushButton(
         tr("取消连续导出"), parentWidget);
     sequenceButtonLayout->addWidget(m_exportRangeButton, 0, 0);
@@ -3350,30 +3404,6 @@ void MainWindow::setupFrameSequenceExportArea(QWidget *parentWidget,
     cardLayout->addWidget(m_sequenceExportPathEdit);
 }
 
-QWidget *MainWindow::createCardHeader(const QString &title,
-                                      const QString &iconPath,
-                                      const QString &badgeText,
-                                      QWidget *parentWidget)
-{
-    auto *headerWidget = new QWidget(parentWidget);
-    auto *headerLayout = new QHBoxLayout(headerWidget);
-    headerLayout->setContentsMargins(0, 0, 0, 0);
-    headerLayout->setSpacing(8);
-
-    auto *iconLabel = new QLabel(headerWidget);
-    iconLabel->setPixmap(loadIcon(iconPath).pixmap(20, 20));
-    auto *titleLabel = new QLabel(title, headerWidget);
-    titleLabel->setProperty("role", QStringLiteral("sectionTitle"));
-    auto *badgeLabel = new QLabel(badgeText, headerWidget);
-    badgeLabel->setProperty("role", QStringLiteral("futureBadge"));
-
-    headerLayout->addWidget(iconLabel);
-    headerLayout->addWidget(titleLabel);
-    headerLayout->addStretch();
-    headerLayout->addWidget(badgeLabel);
-    return headerWidget;
-}
-
 QLabel *MainWindow::addInfoRow(QGridLayout *layout,
                                int row,
                                const QString &fieldName,
@@ -3403,42 +3433,38 @@ void MainWindow::setupVideoArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
 
     m_videoWidget = m_playerController->createVideoOutput(videoFrame);
     m_videoWidget->setObjectName(QStringLiteral("videoWidget"));
-    m_videoWidget->setMinimumSize(480, 270);
+    m_videoWidget->setMinimumSize(480, 135);
     m_videoWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     videoLayout->addWidget(m_videoWidget);
 
-    m_progressSlider = new QSlider(Qt::Horizontal, parentWidget);
+    m_progressSlider = new AuroraTimeline(parentWidget);
     m_progressSlider->setToolTip(tr("播放进度"));
     m_progressSlider->setObjectName(QStringLiteral("progressSlider"));
     m_progressSlider->setRange(0, kProgressMaximum);
 
     m_timeLabel = new QLabel(QStringLiteral("00:00 / 00:00"), parentWidget);
     m_timeLabel->setObjectName(QStringLiteral("timeLabel"));
-    auto *frameTitleLabel = new QLabel(tr("当前帧 / 总帧数"), parentWidget);
-    frameTitleLabel->setProperty("role", QStringLiteral("fieldLabel"));
     m_framePositionLabel = new QLabel(QStringLiteral("— / —"), parentWidget);
     m_framePositionLabel->setObjectName(QStringLiteral("framePositionLabel"));
 
     auto *playbackInfoLayout = new QHBoxLayout;
-    playbackInfoLayout->addWidget(frameTitleLabel);
-    playbackInfoLayout->addWidget(m_framePositionLabel);
-    playbackInfoLayout->addStretch();
+    m_framePositionLabel->setToolTip(tr("当前帧 / 总帧数"));
+    playbackInfoLayout->addWidget(m_progressSlider, 1);
     playbackInfoLayout->addWidget(m_timeLabel);
 
     m_playerGrid->addWidget(videoFrame, 1, 0);
     mainLayout->addLayout(playbackInfoLayout);
-    mainLayout->addWidget(m_progressSlider);
 }
 
 void MainWindow::setupControlArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
 {
-    auto *controlLayout = new QHBoxLayout;
-
-    m_playButton = new QPushButton(tr("播放"), parentWidget);
+    m_playButton = new CrystalButton(CrystalButton::Action::Play, tr("播放"), parentWidget);
+    m_pauseButton = new CrystalButton(CrystalButton::Action::Pause, tr("暂停"), parentWidget);
+    m_previousFrameButton = new CrystalButton(CrystalButton::Action::Previous, tr("上一帧"), parentWidget);
+    m_nextFrameButton = new CrystalButton(CrystalButton::Action::Next, tr("下一帧"), parentWidget);
     m_playButton->setObjectName(QStringLiteral("playButton"));
     m_playButton->setToolTip(tr("播放（空格）"));
     m_playButton->setProperty("primary", true);
-    m_pauseButton = new QPushButton(tr("暂停"), parentWidget);
     m_pauseButton->setObjectName(QStringLiteral("pauseButton"));
     m_pauseButton->setToolTip(tr("暂停（空格）"));
     m_stopButton = new QPushButton(tr("停止"), parentWidget);
@@ -3449,8 +3475,6 @@ void MainWindow::setupControlArea(QWidget *parentWidget, QVBoxLayout *mainLayout
     m_muteButton->setToolTip(m_muteButton->text());
     m_muteButton->setCheckable(true);
 
-    auto *volumeLabel = new QLabel(tr("音量"), parentWidget);
-    volumeLabel->setProperty("role", QStringLiteral("fieldLabel"));
     m_volumeSlider = new QSlider(Qt::Horizontal, parentWidget);
     m_volumeSlider->setObjectName(QStringLiteral("volumeSlider"));
     m_volumeSlider->setToolTip(tr("调节音量"));
@@ -3458,14 +3482,31 @@ void MainWindow::setupControlArea(QWidget *parentWidget, QVBoxLayout *mainLayout
     m_volumeSlider->setValue(kDefaultVolume);
     m_volumeSlider->setMaximumWidth(180);
 
-    controlLayout->addWidget(m_playButton);
-    controlLayout->addWidget(m_pauseButton);
-    controlLayout->addWidget(m_stopButton);
-    controlLayout->addSpacing(16);
-    controlLayout->addWidget(m_muteButton);
-    controlLayout->addWidget(volumeLabel);
-    controlLayout->addWidget(m_volumeSlider);
-    controlLayout->addStretch();
+    auto *controlLayout = new QGridLayout;
+    auto *volume = new QHBoxLayout;
+    auto *percent = new QLabel(parentWidget);
+    percent->setObjectName(QStringLiteral("volumePercent"));
+    percent->setText(QString::number(m_volumeSlider->value()) + '%');
+    percent->setFixedWidth(percent->fontMetrics().horizontalAdvance(QStringLiteral("100%")) + 8);
+    connect(m_volumeSlider, &QSlider::valueChanged, percent, [percent](int value) {
+        percent->setText(QString::number(value) + '%');
+    });
+    m_muteButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    volume->addWidget(m_muteButton);
+    volume->addWidget(m_volumeSlider, 1);
+    volume->addWidget(percent);
+    volume->addStretch(0);
+    auto *transport = new QHBoxLayout;
+    transport->setSpacing(12);
+    transport->addWidget(m_previousFrameButton);
+    transport->addWidget(m_playButton);
+    transport->addWidget(m_pauseButton);
+    transport->addWidget(m_nextFrameButton);
+    controlLayout->addLayout(volume, 0, 0);
+    controlLayout->addLayout(transport, 0, 1);
+    controlLayout->addWidget(m_stopButton, 0, 2, Qt::AlignRight);
+    controlLayout->setColumnStretch(0, 1);
+    controlLayout->setColumnStretch(2, 1);
 
     mainLayout->addLayout(controlLayout);
 }
@@ -3475,10 +3516,8 @@ void MainWindow::setupFrameControlArea(QWidget *parentWidget,
 {
     auto *frameControlLayout = new QHBoxLayout;
 
-    m_previousFrameButton = new QPushButton(tr("上一帧"), parentWidget);
     m_previousFrameButton->setObjectName(QStringLiteral("previousFrameButton"));
     m_previousFrameButton->setToolTip(tr("上一帧（快捷键 D）"));
-    m_nextFrameButton = new QPushButton(tr("下一帧"), parentWidget);
     m_nextFrameButton->setObjectName(QStringLiteral("nextFrameButton"));
     m_nextFrameButton->setToolTip(tr("下一帧（快捷键 F）"));
     auto *frameNumberLabel = new QLabel(tr("帧号"), parentWidget);
@@ -3496,9 +3535,9 @@ void MainWindow::setupFrameControlArea(QWidget *parentWidget,
     m_seekFrameButton->setToolTip(tr("跳转到输入的帧号"));
     m_seekFrameButton->setProperty("primary", true);
 
-    frameControlLayout->addWidget(m_previousFrameButton);
-    frameControlLayout->addWidget(m_nextFrameButton);
-    frameControlLayout->addSpacing(16);
+    // Keep the jump and annotation controls anchored when the frame gains a digit.
+    frameControlLayout->addWidget(m_framePositionLabel, 1, Qt::AlignLeft);
+    m_frameNumberEdit->setMaximumWidth(115);
     frameControlLayout->addWidget(frameNumberLabel);
     frameControlLayout->addWidget(m_frameNumberEdit);
     frameControlLayout->addWidget(m_seekFrameButton);
@@ -3509,14 +3548,14 @@ void MainWindow::setupFrameControlArea(QWidget *parentWidget,
     connect(m_pixelPointButton, &QPushButton::clicked, this, &MainWindow::openPixelPointTool);
     frameControlLayout->addWidget(m_pixelPointButton);
 #endif
-    frameControlLayout->addStretch();
+    frameControlLayout->addStretch(1);
     m_playerPngButton = new QPushButton(parentWidget);
     m_playerPngButton->setObjectName(QStringLiteral("playerPngButton"));
-    m_playerPngButton->setFixedWidth(48);
     m_playerPngButton->setIcon(loadIcon(QStringLiteral(":/icons/export.svg")));
     m_playerPngButton->setToolTip(tr("保存当前帧PNG"));
     m_playerPngButton->setAccessibleName(tr("保存当前帧PNG"));
-    m_playerPngButton->setVisible(false);
+    m_playerPngButton->setText(tr("保存 PNG"));
+    m_playerPngButton->setFixedWidth(106);
     connect(m_playerPngButton, &QPushButton::clicked, this, &MainWindow::exportCurrentFrame);
     frameControlLayout->addWidget(m_playerPngButton);
 
@@ -3529,22 +3568,17 @@ void MainWindow::setupPathArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
     auto *pathLayout = new QHBoxLayout(m_pathArea);
     pathLayout->setContentsMargins(0, 0, 0, 0);
 
-    auto *pathLabel = new QLabel(tr("视频路径"), parentWidget);
-    pathLabel->setProperty("role", QStringLiteral("fieldLabel"));
-    m_pathEdit = new QLineEdit(parentWidget);
+    m_pathEdit = new AuroraPathEdit(m_pathArea);
     m_pathEdit->setObjectName(QStringLiteral("pathEdit"));
     m_pathEdit->setReadOnly(true);
     m_pathEdit->setPlaceholderText(tr("点击打开或拖入一个视频文件"));
     m_pathEdit->setToolTip(tr("可将一个本地视频拖到窗口中打开，支持 %1 等格式。")
         .arg(kVideoExtensions.join(QStringLiteral("、")).toUpper()));
-    m_openButton = new QPushButton(tr("浏览…"), parentWidget);
-    m_openButton->setObjectName(QStringLiteral("openButton"));
-    m_openButton->setToolTip(tr("选择视频（Ctrl+O）"));
-    m_openButton->setProperty("primary", true);
-
-    pathLayout->addWidget(pathLabel);
-    pathLayout->addWidget(m_pathEdit, 1);
-    pathLayout->addWidget(m_openButton);
+    m_pathEdit->setAccessibleName(tr("视频路径"));
+    m_pathEdit->setPlaceholderText(tr("拖入视频或按 Ctrl+O 打开"));
+    m_pathEdit->setMinimumWidth(32);
+    connect(m_pathEdit, &QLineEdit::textChanged, m_pathEdit, &QLineEdit::setToolTip);
+    pathLayout->addWidget(m_pathEdit);
 
     m_statusLabel = new QLabel(tr("未加载视频"), parentWidget);
     m_statusLabel->setObjectName(QStringLiteral("statusLabel"));
@@ -3552,17 +3586,13 @@ void MainWindow::setupPathArea(QWidget *parentWidget, QVBoxLayout *mainLayout)
     m_frameIndexStatusLabel->setProperty("role", QStringLiteral("muted"));
     m_frameIndexStatusLabel->setWordWrap(true);
 
-    mainLayout->addWidget(m_pathArea);
+    m_statusLabel->setWordWrap(true);
     mainLayout->addWidget(m_statusLabel);
-    mainLayout->addWidget(m_frameIndexStatusLabel);
 }
 
 void MainWindow::setupIcons()
 {
     const QSize iconSize(18, 18);
-    m_openButton->setIcon(loadPrimaryIcon(
-        QStringLiteral(":/icons/browse_dark.svg"),
-        QStringLiteral(":/icons/browse.svg")));
     m_playButton->setIcon(loadPrimaryIcon(
         QStringLiteral(":/icons/play_dark.svg"),
         QStringLiteral(":/icons/play.svg")));
@@ -3584,7 +3614,7 @@ void MainWindow::setupIcons()
     m_createSequenceVideoButton->setIcon(loadPrimaryIcon(
         QStringLiteral(":/icons/convert_dark.svg"),
         QStringLiteral(":/icons/convert.svg")));
-    m_openButton->setIconSize(iconSize);
+    m_playerOpenButton->setIconSize(iconSize);
     m_playButton->setIconSize(iconSize);
     m_pauseButton->setIconSize(iconSize);
     m_stopButton->setIconSize(iconSize);
@@ -3599,16 +3629,16 @@ void MainWindow::setupIcons()
 
 bool MainWindow::loadStyleSheet()
 {
-    QFile styleFile(QStringLiteral(":/styles/black_gold.qss"));
+    QFile styleFile(QStringLiteral(":/styles/aurora_glass.qss"));
     if (!styleFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
         qWarning().noquote()
-            << tr("无法加载黑金样式：%1").arg(styleFile.errorString());
+            << tr("无法加载样式 %1：%2").arg(styleFile.fileName(), styleFile.errorString());
         return false;
     }
 
     const QByteArray styleData = styleFile.readAll();
     if (styleData.isEmpty()) {
-        qWarning().noquote() << tr("黑金样式资源内容为空。");
+        qWarning().noquote() << tr("样式资源内容为空：%1").arg(styleFile.fileName());
         return false;
     }
 
@@ -3621,9 +3651,14 @@ QIcon MainWindow::loadIcon(const QString &resourcePath) const
     const QIcon icon(resourcePath);
     if (icon.isNull()) {
         qWarning().noquote() << tr("无法加载 SVG 图标：%1").arg(resourcePath);
+        return icon;
     }
-
-    return icon;
+    QPixmap pixels = icon.pixmap(QSize(24, 24), 2.0);
+    QPainter painter(&pixels);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    painter.fillRect(pixels.rect(), QColor(QStringLiteral("#85efff")));
+    painter.end();
+    return QIcon(pixels);
 }
 
 QIcon MainWindow::loadPrimaryIcon(
@@ -4105,13 +4140,29 @@ void MainWindow::setupIndexedLocationVerification()
                         .arg(QApplication::focusWidget() ? QApplication::focusWidget()->objectName() : QString()));
                     return;
                 }
+                const bool expectPng = state->displayExpectedControls;
+                auto *transportButton = state->displayPlaying ? m_pauseButton : m_playButton;
+                if (m_isFocusPlayback && state->displayExpectedControls
+                    && (m_playerHeader->y() <= 0 || m_playerHeader->x() <= 0
+                        || m_playerControls->width() > 1040
+                        || qAbs(m_playerControls->geometry().center().x() - m_playerStage->rect().center().x()) > 1
+                        || m_playerControls->geometry().bottom() >= m_playerStage->height() - 1
+                        || m_videoFrame->geometry() != m_playerStage->rect())) {
+                    finish(QStringLiteral("floating controls shifted the video or lost their insets"));
+                    return;
+                }
+                if (state->displayExpectedControls && (transportButton->height() != transportButton->width()
+                    || !m_playerControls->rect().contains(transportButton->geometry()))) {
+                    finish(QStringLiteral("crystal transport clipped or distorted"));
+                    return;
+                }
                 if (m_videoWidget->winId() != state->displayVideoWindow
                     || m_isFocusPlayback != state->displayExpectedFocus
                     || isFullScreen() != state->displayExpectedFullScreen
                     || m_headerFrame->isVisible() == m_isFocusPlayback
                     || m_toolsPanel->isVisible() == m_isFocusPlayback
                     || m_pathArea->isVisible() == m_isFocusPlayback
-                    || m_playerPngButton->isVisible() != (m_isFocusPlayback && state->displayExpectedControls)
+                    || m_playerPngButton->isVisible() != expectPng
                     || m_playerPngButton->isEnabled() != m_exportFrameButton->isEnabled()
                     || (m_isFrameSeekPending && !overlayWait)
                     || (state->displayPlaying
@@ -4155,7 +4206,10 @@ void MainWindow::setupIndexedLocationVerification()
                         finish(QStringLiteral("missing playback tooltip: %1").arg(control->objectName()));
                         return;
                     }
-                    if (control->isVisible() != state->displayExpectedControls
+                    bool expected = state->displayExpectedControls;
+                    if (control == m_playButton || control == m_pauseButton)
+                        expected = expected && control == transportButton;
+                    if (control->isVisible() != expected
                         || (control->isVisible() && !content.contains(
                             QRect(control->mapTo(centralWidget(), QPoint()), control->size())))) {
                         finish(QStringLiteral("display mode clipped a playback control"));
@@ -4208,7 +4262,7 @@ void MainWindow::setupIndexedLocationVerification()
                 }
                 if (m_isFocusPlayback && state->displayExpectedControls) {
                     const HWND stage = reinterpret_cast<HWND>(m_playerStage->effectiveWinId());
-                    for (QWidget *control : QList<QWidget *>{m_playerOpenButton, m_playButton,
+                    for (QWidget *control : QList<QWidget *>{m_playerOpenButton, transportButton,
                                                              m_volumeSlider, m_playbackFullScreenButton}) {
                         QWidget *panel = m_playerHeader->isAncestorOf(control) ? m_playerHeader : m_playerControls;
                         const HWND panelWindow = reinterpret_cast<HWND>(panel->winId());
@@ -4255,7 +4309,7 @@ void MainWindow::setupIndexedLocationVerification()
                         }
                     }
                     if (state->displayExpectedControls) {
-                        for (QWidget *control : QList<QWidget *>{m_playerOpenButton, m_playButton,
+                        for (QWidget *control : QList<QWidget *>{m_playerOpenButton, transportButton,
                                                                  m_volumeSlider, m_playbackFullScreenButton}) {
                             QWidget *panel = m_playerHeader->isAncestorOf(control) ? m_playerHeader : m_playerControls;
                             const HWND panelWindow = reinterpret_cast<HWND>(panel->winId());
@@ -4398,11 +4452,21 @@ void MainWindow::setupIndexedLocationVerification()
             }
             if (state->phase == 41) {
                 if (!m_playerController->sourceFrameMatches(identity) || m_isFrameSeekPending) return;
+                if (action.value(QStringLiteral("check_appearance")).toBool()) {
+                    const auto targetMs = qRound64(identity.value(QStringLiteral("media-pts")).toDouble() * 1000);
+                    handlePositionChanged(targetMs + 1500);
+                    if (m_position != targetMs || m_progressSlider->value() != sliderFromPosition(targetMs)
+                        || m_stepPresentationActive || !m_stepButtonImages.isEmpty()) {
+                        finish(QStringLiteral("late position displaced confirmed frame"));
+                        return;
+                    }
+                }
                 if (identity.value(QStringLiteral("source-ordinal")).toInteger(-1) != state->stepTarget
                     || (kind != QStringLiteral("seek")
                         && identity.value(QStringLiteral("file-id")) != state->stepBefore.value(QStringLiteral("file-id")))
                     || identity.value(QStringLiteral("request-id")) == state->stepBefore.value(QStringLiteral("request-id"))
                     || m_currentUiFrameNumber != state->stepTarget + 1
+                    || !m_framePositionLabel->property("confirmed").toBool()
                     || m_playbackState != PlaybackTypes::PausedState || !m_exportFrameButton->isEnabled()
                     || m_frameStepHoldTimer->isActive() || m_isFrameStepContinuous) {
                     finish(QStringLiteral("indexed step confirmed wrong identity or control state"));
@@ -4565,6 +4629,7 @@ void MainWindow::setupIndexedLocationVerification()
                     if (!m_isTimePreview || m_isFrameSeekPending || m_currentUiFrameNumber != 0 || !identity.isEmpty()
                         || index.value(QStringLiteral("building")).toBool() || frames != state->previewPrefixFrames
                         || preview.value(QStringLiteral("packet-pos")).toInteger(-1) < 0
+                        || m_framePositionLabel->property("confirmed").toBool()
                         || !m_framePositionLabel->text().startsWith(tr("未确认"))
                         || m_pngDialog || !canRequestPreviewPng()) {
                         finish(QStringLiteral("time preview built the source index or claimed a frame identity"));
@@ -4728,6 +4793,11 @@ void MainWindow::setupIndexedLocationVerification()
                 if (kind == QStringLiteral("preview-forward") || kind == QStringLiteral("preview-backward")) {
                     state->phase = 54;
                     key(kind == QStringLiteral("preview-backward") ? Qt::Key_D : Qt::Key_F);
+                    if (m_pendingPausedStep != FrameStepDirection::None
+                        && (m_playerPngButton->isEnabled() || m_exportFrameButton->isEnabled())) {
+                        finish(QStringLiteral("PNG controls remained enabled during queued preview step"));
+                        return;
+                    }
                 } else if (kind == QStringLiteral("preview-png")) {
                     state->phase = 55;
                     m_exportFrameButton->click();
@@ -5295,6 +5365,38 @@ void MainWindow::setupIndexedLocationVerification()
             state->stepBefore = identity;
             const qint64 ordinal = identity.value(QStringLiteral("source-ordinal")).toInteger(-1);
             const qint64 savedPosition = m_position;
+            const bool checkAppearance = action.value(QStringLiteral("check_appearance")).toBool();
+            const auto stepAppearance = [this] {
+                QMap<QString, QImage> images;
+                const QImage panel = m_playerControls->grab().toImage();
+                const qreal scale = panel.devicePixelRatio();
+                for (QWidget *widget : QList<QWidget *>{m_previousFrameButton, m_nextFrameButton,
+                         m_progressSlider, m_pixelPointButton, m_playerPngButton, m_framePositionLabel,
+                         m_statusLabel, m_exportFrameButton, m_sequenceStartEdit, m_exportAllButton}) {
+                    if (!widget->isVisible()) continue;
+                    if (widget->parentWidget() == m_playerControls) {
+                        images.insert(widget->objectName(), panel.copy(QRect(widget->pos() * scale, widget->size() * scale)));
+                    } else {
+                        const auto surface = widget->parentWidget()->grab().toImage();
+                        images.insert(widget->objectName(), surface.copy(QRect(widget->pos() * scale, widget->size() * scale)));
+                    }
+                }
+                return images;
+            };
+            if (action.value(QStringLiteral("expand_export")).toBool() && !m_exportSection->isChecked()) {
+                m_exportSection->click();
+                return;
+            }
+            if (checkAppearance && m_exportSection->isChecked()
+                && m_toolsPanel->widget()->height() < m_toolsPanel->widget()->minimumSizeHint().height()) return;
+            if (checkAppearance && m_exportAllButton->isVisible()
+                && m_sequenceEndEdit->geometry().intersects(m_exportAllButton->geometry())) {
+                finish(QStringLiteral("expanded export controls overlap"));
+                return;
+            }
+            const auto beforeStep = checkAppearance ? stepAppearance() : QMap<QString, QImage>();
+            const auto beforeTime = m_timeLabel->text();
+            const int beforeValue = m_progressSlider->value();
             m_position = 0;
             if (kind == QStringLiteral("seek")) {
                 const qint64 uiFrame = action.value(QStringLiteral("ui_frame")).toInteger(-1) == -1
@@ -5322,6 +5424,40 @@ void MainWindow::setupIndexedLocationVerification()
                 return;
             }
             m_position = savedPosition;
+            if (checkAppearance) {
+                handlePositionChanged(savedPosition + 1500);
+                handlePositionChanged(qMax<qint64>(0, savedPosition - 1000));
+                const auto during = stepAppearance();
+                QStringList changed;
+                for (auto it = beforeStep.cbegin(); it != beforeStep.cend(); ++it) {
+                    if (it.value() != during.value(it.key())) changed.append(it.key());
+                }
+                if (beforeTime != m_timeLabel->text() || beforeValue != m_progressSlider->value())
+                    changed.append(QStringLiteral("intermediate-position"));
+                if (!changed.isEmpty() || m_progressSlider->isEnabled()
+                    || m_playerPngButton->isEnabled() || m_pixelPointButton->isEnabled()) {
+                    finish(QStringLiteral("step changed pixels: %1; active controls: %2 %3 %4")
+                        .arg(changed.join(',')).arg(m_progressSlider->isEnabled())
+                        .arg(m_playerPngButton->isEnabled()).arg(m_pixelPointButton->isEnabled()));
+                    return;
+                }
+                if (action.value(QStringLiteral("expire_step")).toBool()) {
+                    m_stepPresentationTimer->stop();
+                    QMetaObject::invokeMethod(m_stepPresentationTimer, "timeout", Qt::DirectConnection);
+                    handlePositionChanged(savedPosition + 2000);
+                    auto delayed = stepAppearance();
+                    delayed.remove(m_statusLabel->objectName());
+                    auto expected = beforeStep;
+                    expected.remove(m_statusLabel->objectName());
+                    if (delayed != expected || beforeTime != m_timeLabel->text()
+                        || (!m_statusLabel->text().startsWith(tr("正在确认第"))
+                            && !m_statusLabel->text().startsWith(tr("等待第")))
+                        || m_playerPngButton->isEnabled() || m_stepPresentationTimer->isActive()) {
+                        finish(QStringLiteral("slow step did not expose the pending state"));
+                        return;
+                    }
+                }
+            }
             if (!m_isFrameSeekPending || m_activeSeekUiFrameNumber != state->stepTarget + 1
                 || m_currentUiFrameNumber != 0 || m_previousFrameButton->isEnabled()
                 || m_nextFrameButton->isEnabled() || m_exportFrameButton->isEnabled()
@@ -6211,7 +6347,7 @@ void MainWindow::recordFrameDeliveryVerificationResult(
 
 void MainWindow::connectUi()
 {
-    connect(m_openButton, &QPushButton::clicked, this, &MainWindow::openVideo);
+    connect(m_playerOpenButton, &QPushButton::clicked, this, &MainWindow::openVideo);
     connect(m_playButton, &QPushButton::clicked, this, &MainWindow::playVideo);
     connect(m_pauseButton, &QPushButton::clicked, this, &MainWindow::pauseVideo);
     connect(m_stopButton, &QPushButton::clicked, this, &MainWindow::stopVideo);
@@ -6290,6 +6426,14 @@ void MainWindow::connectPlayerController()
                     && toUiFrameNumber(ordinal) != m_activeSeekUiFrameNumber)) {
                 return;
             }
+            endStepPresentation();
+            const double pts = identity.value(QStringLiteral("media-pts")).toDouble(-1);
+            m_useConfirmedPosition = pts >= 0 && pts < double(std::numeric_limits<qint64>::max()) / 1000.0;
+            if (m_useConfirmedPosition && !m_isSeeking) {
+                m_position = qRound64(pts * 1000.0);
+                m_progressSlider->setValue(sliderFromPosition(m_position));
+                updateTimeLabel(m_position);
+            }
             m_isFrameSeekPending = false;
             m_activeSeekUiFrameNumber = 0;
             m_queuedSeekUiFrameNumber = 0;
@@ -6298,6 +6442,8 @@ void MainWindow::connectPlayerController()
             setStatusText(tr("已确认第%1帧").arg(toUiFrameNumber(ordinal)));
         } else {
             const bool interrupted = m_isFrameSeekPending;
+            m_useConfirmedPosition = false;
+            if (interrupted) endStepPresentation();
             m_isFrameSeekPending = false;
             m_activeSeekUiFrameNumber = 0;
             m_queuedSeekUiFrameNumber = 0;
@@ -6342,6 +6488,7 @@ void MainWindow::connectPlayerController()
         if (m_isFrameSeekPending) {
             m_playerSourceIndexFrames = frames;
             clearFrameStepKeyState();
+            if (m_stepPresentationTimer->isActive()) return;
             setStatusText(m_activeSeekUiFrameNumber > 0
                 ? tr("等待第%1帧：播放器已索引%2 / %3")
                     .arg(m_activeSeekUiFrameNumber).arg(frames).arg(totalFrameText())
@@ -6914,6 +7061,7 @@ void MainWindow::requestFrameStep(FrameStepDirection direction)
     }
     if (!canPrepareFrameStep()) return;
     m_pendingPausedStep = direction;
+    if (m_isTimePreview) updateExportControls();
     m_playerController->pause();
     if (m_playbackState == PlaybackTypes::PausedState) restorePausedSourceFrame();
     if (!hasUsableFrameIndex() && m_isBuildingFrameIndex) {
@@ -6929,6 +7077,44 @@ void MainWindow::resumePendingFrameStep()
     const FrameStepDirection direction = m_pendingPausedStep;
     m_pendingPausedStep = FrameStepDirection::None;
     stepFrameByDirection(direction);
+}
+
+void MainWindow::beginStepPresentation()
+{
+    // Render each surface once at its original pixel origin. Grabbing individual
+    // buttons adds a background and changes text alignment at fractional DPI.
+    QHash<QWidget *, QPixmap> surfaces;
+    const QList<QWidget *> controls{m_previousFrameButton, m_nextFrameButton,
+        m_playerPngButton, m_exportFrameButton, m_sequenceStartEdit, m_sequenceEndEdit,
+        m_setSequenceStartButton, m_setSequenceEndButton, m_exportRangeButton, m_exportAllButton,
+#ifdef VIDEOMAGIC_LIBMPV_INDEXED
+        m_pixelPointButton,
+#endif
+    };
+    for (auto *control : controls) {
+        if (!control->isVisible() || !control->isEnabled()) continue;
+        auto *surface = control->parentWidget();
+        if (!surfaces.contains(surface)) surfaces.insert(surface, surface->grab());
+        const bool suppressBackground = surface != m_playerControls && !control->testAttribute(Qt::WA_NoSystemBackground);
+        m_stepButtonImages.insert(control, {surfaces.value(surface), control->geometry(), suppressBackground});
+        if (suppressBackground) control->setAttribute(Qt::WA_NoSystemBackground);
+    }
+    m_stepPresentationActive = true;
+    static_cast<AuroraTimeline *>(m_progressSlider)->setStepping(m_progressSlider->isEnabled());
+    m_stepPresentationTimer->start(kPlayerWaitNoticeDelayMs);
+}
+
+void MainWindow::endStepPresentation()
+{
+    if (!m_stepPresentationActive) return;
+    m_stepPresentationActive = false;
+    m_stepPresentationTimer->stop();
+    for (auto it = m_stepButtonImages.cbegin(); it != m_stepButtonImages.cend(); ++it) {
+        if (it->restoreBackground) it.key()->setAttribute(Qt::WA_NoSystemBackground, false);
+        it.key()->update();
+    }
+    m_stepButtonImages.clear();
+    static_cast<AuroraTimeline *>(m_progressSlider)->setStepping(false);
 }
 
 bool MainWindow::stepFrameByDirection(FrameStepDirection direction)
@@ -6982,8 +7168,15 @@ bool MainWindow::stepFrameByDirection(FrameStepDirection direction)
         return false;
     }
 
+    // The backend can invalidate the old identity synchronously inside locate().
+    if (indexed && m_playbackState == PlaybackTypes::PausedState && !m_isTimePreview
+        && m_currentUiFrameNumber > 0) beginStepPresentation();
     seekToUiFrame(targetUiFrameNumber,
                   indexed && isFrameStepDirectionHeld(direction));
+    if (!m_isFrameSeekPending && m_stepPresentationActive) {
+        endStepPresentation();
+        updateCurrentFrame(m_position);
+    }
     return m_isFrameSeekPending
         && (m_activeSeekUiFrameNumber == targetUiFrameNumber
             || m_queuedSeekUiFrameNumber == targetUiFrameNumber);
@@ -6999,6 +7192,10 @@ void MainWindow::seekToUiFrame(qint64 uiFrameNumber, bool keepFrameStepKeys)
             || m_isTranscoding || m_videoTranscodeService->isRunning()) {
             return;
         }
+        if (m_isFrameSeekPending && m_stepPresentationActive) {
+            endStepPresentation();
+            updateCurrentFrameFromInternalIndex(-1);
+        }
         if (!keepFrameStepKeys) {
             clearFrameStepKeyState();
         }
@@ -7013,7 +7210,9 @@ void MainWindow::seekToUiFrame(qint64 uiFrameNumber, bool keepFrameStepKeys)
         m_activeSeekUiFrameNumber = uiFrameNumber;
         m_queuedSeekUiFrameNumber = 0;
         m_playerSourceIndexFrames = 0;
-        setStatusText(tr("正在确认第%1帧").arg(uiFrameNumber));
+        if (m_stepPresentationTimer->isActive()) updatePlayerWaitNotice();
+        else
+            setStatusText(tr("正在确认第%1帧").arg(uiFrameNumber));
         updatePlaybackControls();
         return;
     }
@@ -7188,6 +7387,12 @@ void MainWindow::finishFrameSeekRequest()
 
 void MainWindow::resetFrameSeekRequest()
 {
+    m_useConfirmedPosition = false;
+    if (m_stepPresentationActive) {
+        endStepPresentation();
+        updateCurrentFrameFromInternalIndex(-1);
+        setStatusText(tr("源帧确认已中断"));
+    }
     m_pendingPausedStep = FrameStepDirection::None;
     m_pendingPreviewPng = false;
 #ifdef VIDEOMAGIC_LIBMPV_INDEXED
@@ -7612,8 +7817,8 @@ void MainWindow::updateCurrentFrameFromInternalIndex(
         m_currentUiFrameNumber = 0;
     }
 
-    m_framePositionLabel->setText(
-        tr("%1 / %2").arg(currentFrameText, totalFrameText()));
+    if (!m_stepPresentationActive)
+        m_framePositionLabel->setText(tr("%1 / %2").arg(currentFrameText, totalFrameText()));
     updateFrameControls();
 }
 
@@ -7666,15 +7871,24 @@ void MainWindow::updateFrameControls()
 
 void MainWindow::updateExportControls()
 {
+    const auto identity = m_playerController->confirmedSourceFrame();
     const bool indexedFrame = m_playerController->supportsIndexedFrameLocation()
-        && m_playerController->sourceFrameMatches(m_playerController->confirmedSourceFrame());
+        && m_playerController->sourceFrameMatches(identity);
     const bool hasValidCurrentFrame = (m_playerController->supportsPreciseFrameAccess() || indexedFrame)
         && hasUsableFrameIndex()
         && isValidUiFrameNumber(m_currentUiFrameNumber, m_frameIndex);
-    m_exportFrameLabel->setText(
-        hasValidCurrentFrame
-            ? QString::number(m_currentUiFrameNumber)
-            : QStringLiteral("—"));
+    const bool confirmed = indexedFrame && hasValidCurrentFrame && !m_isTimePreview
+        && !m_isSeeking && !m_isFrameSeekPending && m_playbackState == PlaybackTypes::PausedState
+        && identity.value(QStringLiteral("source-ordinal")).toInteger(-1) == toInternalFrameIndex(m_currentUiFrameNumber);
+    if (!m_stepPresentationActive && m_framePositionLabel->property("confirmed").toBool() != confirmed) {
+        m_framePositionLabel->setProperty("confirmed", confirmed);
+        m_framePositionLabel->setToolTip(confirmed ? tr("已确认源帧 · 当前帧 / 总帧数") : tr("当前帧 / 总帧数"));
+        m_framePositionLabel->style()->unpolish(m_framePositionLabel);
+        m_framePositionLabel->style()->polish(m_framePositionLabel);
+        m_framePositionLabel->update();
+    }
+    if (!m_stepPresentationActive)
+        m_exportFrameLabel->setText(hasValidCurrentFrame ? QString::number(m_currentUiFrameNumber) : QStringLiteral("—"));
 
     const bool canExport = m_hasMedia
         && hasValidCurrentFrame
@@ -7743,6 +7957,8 @@ void MainWindow::updateFrameSequenceExportControls()
         canPrepare && hasValidCurrentFrame);
     m_exportRangeButton->setEnabled(canPrepare && hasValidRange);
     m_exportAllButton->setEnabled(canPrepare);
+    m_exportSection->setBusy(m_isExporting || m_frameExportService->isRunning()
+        || m_isSequenceExporting || m_frameSequenceExportService->isRunning());
     m_cancelSequenceExportButton->setEnabled(
         m_isSequenceExporting
         && !m_isCancelingSequenceExport
@@ -7764,6 +7980,7 @@ void MainWindow::updateFrameSequenceVideoControls()
     const bool hasSelection = !m_selectedSequenceVideoDirectory.isEmpty()
         && !m_selectedSequenceVideoOutputPath.isEmpty();
 
+    m_sequenceSection->setBusy(isVideoTaskActive);
     m_selectSequenceVideoDirectoryButton->setEnabled(
         !isVideoTaskActive && !isTranscodeTaskActive);
     m_selectSequenceVideoOutputButton->setEnabled(
@@ -7805,6 +8022,7 @@ void MainWindow::updateVideoTranscodeControls()
     const bool hasOutputPath = !m_selectedTranscodeOutputPath.isEmpty();
     const bool hasCommittedResult = !m_transcodeResultEdit->text().isEmpty();
 
+    m_transcodeSection->setBusy(isTranscodeTaskActive);
     m_transcodeFormatCombo->setEnabled(canConfigure);
     m_transcodeResolutionCombo->setEnabled(canConfigure);
     m_transcodeFrameRateCombo->setEnabled(canConfigure);
@@ -9006,7 +9224,7 @@ void MainWindow::completeFrameSequenceVideoUiVerification(
     m_isCreatingSequenceVideo = true;
     m_isCancelingSequenceVideo = false;
     updatePlaybackControls();
-    const bool taskLockValid = !m_openButton->isEnabled()
+    const bool taskLockValid = !m_playerOpenButton->isEnabled()
         && !m_playButton->isEnabled()
         && !m_progressSlider->isEnabled()
         && !m_previousFrameButton->isEnabled()
@@ -9313,6 +9531,9 @@ void MainWindow::completeMediaUiVerification()
         == expectedSequenceDirectory;
     auto *sideScrollArea = findChild<QScrollArea *>(
         QStringLiteral("sideScrollArea"));
+    m_exportSection->setChecked(true);
+    m_sequenceSection->setChecked(true);
+    QApplication::processEvents();
     const bool smallWindowScrollValid = sideScrollArea
         && sideScrollArea->verticalScrollBarPolicy()
             == Qt::ScrollBarAsNeeded
@@ -9392,9 +9613,16 @@ void MainWindow::completeVideoTranscodeUiVerification()
         return;
     }
 
+    m_isTranscodeUiVerificationPending = false;
     resize(minimumSize());
     QApplication::processEvents();
     auto *card = findChild<QFrame *>(QStringLiteral("videoTranscodeCard"));
+    bool sectionsValid = card && card->isHidden() && m_resolutionLabel->isVisible()
+        && !m_containerFormatLabel->isVisible();
+    m_transcodeSection->click();
+    QApplication::processEvents();
+    sectionsValid = sectionsValid && card && card->isVisible()
+        && card->width() <= m_toolsPanel->viewport()->width();
     const QString expectedDefaultOutput = QFileInfo(
         defaultTranscodeOutputPath()).absoluteFilePath();
     const bool defaultStateValid = m_transcodeUiInitialStateValid
@@ -9440,8 +9668,17 @@ void MainWindow::completeVideoTranscodeUiVerification()
         if (!comboBox || !comboBox->view()) {
             return false;
         }
-        comboBox->showPopup();
+        comboBox->setFocus();
         QApplication::processEvents();
+        comboBox->showPopup();
+        // The animated popup may not expose its view in the first event loop turn.
+        QElapsedTimer wait;
+        wait.start();
+        do {
+            QEventLoop loop;
+            QTimer::singleShot(16, &loop, &QEventLoop::quit);
+            loop.exec();
+        } while (!comboBox->view()->isVisible() && wait.elapsed() < 750);
         const QPalette palette = comboBox->view()->palette();
         const QColor textColor = palette.color(QPalette::Active,
                                                QPalette::Text);
@@ -9452,6 +9689,7 @@ void MainWindow::completeVideoTranscodeUiVerification()
         const QColor highlightColor = palette.color(QPalette::Active,
                                                     QPalette::Highlight);
         const bool isVisible = comboBox->view()->isVisible();
+        if (!isVisible) qWarning() << "Popup not visible:" << comboBox->objectName();
         comboBox->hidePopup();
         return isVisible
             && std::abs(textColor.lightness() - baseColor.lightness()) >= 80
@@ -9519,6 +9757,12 @@ void MainWindow::completeVideoTranscodeUiVerification()
         && portrait.height() % 2 == 0;
 
     m_transcodeFormatCombo->setCurrentIndex(1);
+    m_transcodeSection->click();
+    sectionsValid = sectionsValid && !m_transcodeFormatCombo->isVisible();
+    m_transcodeSection->click();
+    QApplication::processEvents();
+    sectionsValid = sectionsValid && m_transcodeFormatCombo->isVisible()
+        && m_transcodeFormatCombo->currentIndex() == 1;
     const bool mkvSuffixValid = QFileInfo(
         m_selectedTranscodeOutputPath).suffix()
                                     .compare(QStringLiteral("mkv"),
@@ -9567,7 +9811,10 @@ void MainWindow::completeVideoTranscodeUiVerification()
     m_isTranscoding = true;
     m_isCancelingTranscode = false;
     updatePlaybackControls();
-    const bool taskLockValid = !m_openButton->isEnabled()
+    m_transcodeSection->click();
+    sectionsValid = sectionsValid && !m_transcodeSection->isEnabled()
+        && m_cancelTranscodeButton->isVisible();
+    const bool taskLockValid = !m_playerOpenButton->isEnabled()
         && !m_playButton->isEnabled()
         && !m_pauseButton->isEnabled()
         && !m_stopButton->isEnabled()
@@ -9622,6 +9869,8 @@ void MainWindow::completeVideoTranscodeUiVerification()
 
     m_isExporting = true;
     updatePlaybackControls();
+    m_exportSection->click();
+    sectionsValid = sectionsValid && !m_exportSection->isEnabled() && m_cancelExportButton->isVisible();
     const bool singleExportLockValid = !m_startTranscodeButton->isEnabled();
     m_isExporting = false;
     m_isSequenceExporting = true;
@@ -9630,6 +9879,9 @@ void MainWindow::completeVideoTranscodeUiVerification()
     m_isSequenceExporting = false;
     m_isCreatingSequenceVideo = true;
     updatePlaybackControls();
+    m_sequenceSection->click();
+    sectionsValid = sectionsValid && !m_sequenceSection->isEnabled()
+        && m_cancelSequenceVideoButton->isVisible();
     const bool sequenceVideoLockValid = !m_startTranscodeButton->isEnabled();
     m_isCreatingSequenceVideo = false;
     updatePlaybackControls();
@@ -9654,6 +9906,8 @@ void MainWindow::completeVideoTranscodeUiVerification()
         && m_transcodeResultEdit->toolTip() == longChinesePath;
 
     const bool verificationPassed = defaultStateValid
+        && sectionsValid && m_transcodeSection->isEnabled()
+        && m_exportSection->isEnabled() && m_sequenceSection->isEnabled()
         && sourceChangeCheckValid
         && uiErrorSanitizationValid
         && presetMappingValid
@@ -9673,7 +9927,6 @@ void MainWindow::completeVideoTranscodeUiVerification()
         && isVisible()
         && winId() != 0;
 
-    m_isTranscodeUiVerificationPending = false;
     m_mediaProbeService->cancel();
     m_frameIndexService->cancel();
     QTextStream output(stdout);
@@ -9687,6 +9940,7 @@ void MainWindow::completeVideoTranscodeUiVerification()
            << (uiErrorSanitizationValid ? "true" : "false") << '\n'
            << "PRESET_MAPPING_VALID="
            << (presetMappingValid ? "true" : "false") << '\n'
+           << "AURORA_SECTIONS_VALID=" << (sectionsValid ? "true" : "false") << '\n'
            << "COMBO_POPUP_READABLE_VALID="
            << (comboPopupReadableValid ? "true" : "false") << '\n'
            << "TRANSCODE_FIELD_LABELS_READABLE_VALID="
@@ -9725,7 +9979,7 @@ void MainWindow::updatePlaybackControls()
         || m_frameSequenceVideoService->isRunning();
     const bool isTranscodeActive = m_isTranscoding
         || m_videoTranscodeService->isRunning();
-    m_openButton->setEnabled(!isSequenceVideoActive && !isTranscodeActive);
+    m_playerOpenButton->setEnabled(!isSequenceVideoActive && !isTranscodeActive);
     m_playButton->setEnabled(
         m_hasMedia
         && m_playbackState != PlaybackTypes::PlayingState
@@ -9738,6 +9992,9 @@ void MainWindow::updatePlaybackControls()
         && m_playbackState == PlaybackTypes::PlayingState
         && !isSequenceVideoActive
         && !isTranscodeActive);
+    const bool playing = m_playbackState == PlaybackTypes::PlayingState;
+    m_playButton->setVisible(!playing);
+    m_pauseButton->setVisible(playing);
     m_stopButton->setEnabled(
         m_hasMedia
         && m_playbackState != PlaybackTypes::StoppedState

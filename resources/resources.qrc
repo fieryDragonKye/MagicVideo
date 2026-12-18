@@ -1,6 +1,7 @@
 <RCC>
     <qresource prefix="/">
-        <file alias="styles/black_gold.qss">../assets/styles/black_gold.qss</file>
+        <file alias="styles/aurora_glass.qss">../assets/styles/aurora_glass.qss</file>
+        <file alias="icons/aurora.svg">../assets/icons/aurora.svg</file>
         <file alias="icons/browse.svg">../assets/icons/browse.svg</file>
         <file alias="icons/browse_dark.svg">../assets/icons/browse_dark.svg</file>
         <file alias="icons/play.svg">../assets/icons/play.svg</file>

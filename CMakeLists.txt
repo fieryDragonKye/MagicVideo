@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(VideoMagic VERSION 0.1.0 LANGUAGES CXX)
+project(VideoMagic VERSION 0.2.0 LANGUAGES CXX)
 
 option(VIDEOMAGIC_PORTABLE "Use the runtime manifest next to the executable" OFF)
 
@@ -69,6 +69,10 @@ qt_add_executable(VideoMagic WIN32
     src/player/VideoPlayerController.h
     src/transcode/VideoTranscodeService.cpp
     src/transcode/VideoTranscodeService.h
+    src/ui/AuroraBackground.cpp
+    src/ui/AuroraBackground.h
+    src/ui/AuroraControls.cpp
+    src/ui/AuroraControls.h
     src/ui/MainWindow.cpp
     src/ui/MainWindow.h
     src/ui/NativeTitleBar.h
@@ -165,6 +169,13 @@ if(VIDEOMAGIC_BUILD_PLAYBACK_TESTS)
         src/ui/PixelPointDialog.h)
     target_include_directories(VideoMagicPixelPointTest PRIVATE src)
     target_link_libraries(VideoMagicPixelPointTest PRIVATE Qt6::Test Qt6::Widgets)
+    enable_testing()
+    add_test(NAME PixelPointDialog COMMAND VideoMagicPixelPointTest -platform offscreen)
+    if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+        get_filename_component(compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        set_tests_properties(PixelPointDialog PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${compiler_bin};PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+    endif()
     if(WIN32 AND VIDEOMAGIC_DARK_TITLE_BAR)
         target_compile_definitions(VideoMagicPixelPointTest PRIVATE VIDEOMAGIC_DARK_TITLE_BAR)
         target_link_libraries(VideoMagicPixelPointTest PRIVATE dwmapi gdi32)

@@ -6,12 +6,15 @@
 
 #include <QElapsedTimer>
 #include <QIcon>
+#include <QHash>
+#include <QPixmap>
 #include <QJsonObject>
 #include <QMainWindow>
 #include <QPoint>
 #include "player/PlaybackTypes.h"
 #include <QString>
 
+class AuroraSection;
 class QFrame;
 class QFileDialog;
 template<typename Result> class QFutureWatcher;
@@ -19,6 +22,7 @@ class QComboBox;
 class QDoubleSpinBox;
 class QEvent;
 class QGridLayout;
+class QHBoxLayout;
 class QIntValidator;
 class QLabel;
 class QLineEdit;
@@ -211,10 +215,6 @@ private:
                                     QVBoxLayout *cardLayout);
     void setupFrameSequenceExportArea(QWidget *parentWidget,
                                       QVBoxLayout *cardLayout);
-    QWidget *createCardHeader(const QString &title,
-                              const QString &iconPath,
-                              const QString &badgeText,
-                              QWidget *parentWidget);
     QLabel *addInfoRow(QGridLayout *layout,
                        int row,
                        const QString &fieldName,
@@ -400,12 +400,25 @@ private:
     VideoTranscodeService *m_videoTranscodeService = nullptr;
     QTimer *m_frameSeekTimeoutTimer = nullptr;
     QTimer *m_frameStepHoldTimer = nullptr;
+    void beginStepPresentation();
+    void endStepPresentation();
+    QTimer *m_stepPresentationTimer = nullptr;
+    bool m_stepPresentationActive = false;
+    bool m_useConfirmedPosition = false;
+    struct StepControlImage {
+        QPixmap surface;
+        QRect geometry;
+        bool restoreBackground;
+    };
+    QHash<QWidget *, StepControlImage> m_stepButtonImages;
     QVideoSink *m_connectedVideoSink = nullptr;
     QMetaObject::Connection m_videoFrameConnection;
     QWidget *m_videoWidget = nullptr;
     QFrame *m_videoPanel = nullptr;
     QWidget *m_playerStage = nullptr;
     QGridLayout *m_playerGrid = nullptr;
+    QHBoxLayout *m_headerDock = nullptr;
+    QHBoxLayout *m_transportDock = nullptr;
     QFrame *m_videoFrame = nullptr;
     QFrame *m_playerHeader = nullptr;
     QFrame *m_playerControls = nullptr;
@@ -425,6 +438,9 @@ private:
     QFrame *m_headerFrame = nullptr;
     QSplitter *m_contentSplitter = nullptr;
     QScrollArea *m_toolsPanel = nullptr;
+    AuroraSection *m_transcodeSection = nullptr;
+    AuroraSection *m_exportSection = nullptr;
+    AuroraSection *m_sequenceSection = nullptr;
     QWidget *m_pathArea = nullptr;
     QPushButton *m_focusPlaybackButton = nullptr;
     QPushButton *m_playbackFullScreenButton = nullptr;
@@ -439,7 +455,6 @@ private:
     bool m_focusBeforeFullScreen = false;
     bool m_changingDisplayMode = false;
     FrameStepDirection m_pendingPausedStep = FrameStepDirection::None;
-    QPushButton *m_openButton = nullptr;
     QPushButton *m_playButton = nullptr;
     QPushButton *m_pauseButton = nullptr;
     QPushButton *m_stopButton = nullptr;

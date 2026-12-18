@@ -1,0 +1,126 @@
+QMainWindow { background: #050c20; }
+QWidget#centralWidget { font-size: 14px; color: #edf7ff; }
+QLabel { color: #d4e5fb; background: transparent; }
+QFrame[panel="true"], QFrame[card="true"] {
+    background: qlineargradient(x1:0,y1:0,x2:0.9,y2:1,
+        stop:0 rgba(46,89,128,158), stop:0.32 rgba(15,34,66,198),
+        stop:0.78 rgba(15,25,58,182), stop:1 rgba(65,58,117,156));
+    border: 1px solid rgba(160,203,255,76);
+    border-top-color: rgba(178,239,255,154);
+    border-bottom-color: rgba(184,169,255,105);
+    border-radius: 17px;
+}
+QFrame#headerFrame { background: transparent; border: 0; }
+QLabel#titleLabel {
+    color: #f4fcff; font: bold 20px "Segoe UI"; min-height: 34px; padding-left: 39px;
+    background: transparent url(:/icons/aurora.svg) no-repeat left center;
+}
+QLineEdit#pathEdit {
+    background: rgba(3,16,39,80); border: 1px solid rgba(127,201,255,39);
+    color: #c6dcf3; padding: 2px 8px; font-size: 13px;
+}
+QLineEdit#pathEdit:focus { border-color: #8eefff; }
+QLabel[role="muted"] { color: #c2d6ee; font-size: 12px; }
+QLabel[role="sectionTitle"] { font-size: 16px; font-weight: 700; color: #f1f9ff; }
+QLabel[role="subsectionTitle"] { font-weight: 600; color: #9aeeff; }
+QLabel[role="value"] { color: #f0f7ff; }
+QLabel[role="fieldLabel"] { color: #c5daef; }
+QLabel#timeLabel { color: #91f7ff; font: 14px "Consolas"; }
+QLabel#framePositionLabel { color: #e9f5ff; font-weight: 600; padding: 3px 6px; border: 1px solid transparent; border-radius: 9px; }
+QLabel#framePositionLabel[confirmed="true"] { color: #ffdc97; background: rgba(255,195,75,22); border-color: rgba(255,209,122,108); }
+QLabel#volumePercent { color: #c3ddff; font: 13px "Consolas"; }
+QFrame#playerControls QPushButton#playButton, QFrame#playerControls QPushButton#pauseButton,
+QFrame#playerControls QPushButton#previousFrameButton, QFrame#playerControls QPushButton#nextFrameButton {
+    background: transparent; border: none; padding: 0;
+}
+QPushButton#playerPngButton, QPushButton#pixelPointButton { color: #acfbff; border-color: #538aa9; }
+QPushButton#playerPngButton:disabled, QPushButton#pixelPointButton:disabled { color: #8498b2; border-color: #30435e; }
+QLabel#statusLabel { color: #c0f3ff; padding: 4px 6px; }
+QLabel#playerWaitNotice {
+    background: #10233f; color: #b6faff; border: 1px solid #5790b0;
+    border-top-color: #9ae5ff; border-radius: 9px; padding: 7px 12px;
+}
+QFrame#videoFrame { background: #02050a; border: 1px solid #405978; }
+QWidget#videoWidget { background: #02050a; }
+/* Native overlays need opaque backing, including when they cover bright footage. */
+QFrame#playerHeader, QFrame#playerControls {
+    background: qlineargradient(x1:0,y1:0,x2:1,y2:0.5,
+        stop:0 #185672, stop:0.26 #102944, stop:0.68 #101e41, stop:1 #35306a);
+    border: 1px solid #506e93; border-top-color: #88bdce; border-bottom-color: #776fa9; border-radius: 14px;
+}
+QFrame#playerControls QPushButton#playButton, QFrame#playerControls QPushButton#pauseButton { min-height: 62px; }
+QFrame#playerControls QPushButton#previousFrameButton, QFrame#playerControls QPushButton#nextFrameButton { min-height: 38px; }
+QPushButton {
+    min-height: 30px; padding: 3px 10px; color: #ecf7ff;
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(134,201,255,39),stop:1 rgba(89,141,255,17));
+    border: 1px solid rgba(165,215,255,84); border-radius: 10px;
+}
+QPushButton:hover, QPushButton:checked { background: #20456a; border-color: #63dbf7; color: #b4fbff; }
+QPushButton:pressed { background: #092541; }
+QPushButton[primary="true"] {
+    color: #061d3b; font-weight: 700; border-color: #a1f4ff;
+    background: qlineargradient(x1:0,y1:0,x2:1,y2:0.3,stop:0 #95fbff,stop:0.48 #56d8ff,stop:1 #89aaff);
+}
+QPushButton[primary="true"]:hover { background: #a1f5ff; color: #041935; }
+QPushButton[primary="true"]:pressed { background: #54b5ef; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+    min-height: 30px; padding: 2px 8px; color: #eff9ff; background: rgba(4,14,37,160);
+    border: 1px solid rgba(151,193,255,69); border-radius: 9px;
+    selection-background-color: #216196; selection-color: white;
+}
+QPushButton:focus, QPushButton[primary="true"]:focus, QLineEdit:focus, QComboBox:focus,
+QSpinBox:focus, QDoubleSpinBox:focus { border-color: #c2fbff; }
+QPushButton:disabled, QPushButton[primary="true"]:disabled, QLineEdit:disabled,
+QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+    background: #15223b; color: #8498b2; border-color: #30435e;
+}
+QComboBox QAbstractItemView, QComboBox QAbstractItemView::item {
+    color: #f1f8ff; background: #101f3c; selection-background-color: #215287; selection-color: white;
+}
+QComboBox QAbstractItemView::item { min-height: 28px; padding: 2px 8px; }
+QComboBox QAbstractItemView::item:hover, QComboBox QAbstractItemView::item:selected { background: #215287; }
+QComboBox QAbstractItemView::item:disabled { color: #869bb2; }
+QFrame#exportSeparator { background: #415777; border: none; max-height: 1px; }
+QProgressBar { min-height: 18px; color: white; background: #0c1933; border: 1px solid #395277; border-radius: 6px; text-align: center; }
+QProgressBar::chunk { background: #23618b; border-radius: 5px; }
+QSlider::groove:horizontal { height: 5px; background: #354d6e; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #539dff,stop:1 #64f4ff); border-radius: 2px; }
+QSlider::handle:horizontal { width: 15px; margin: -5px 0; background: #86f6ff; border: 1px solid #ecffff; border-radius: 7px; }
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus { background: white; border-color: #4be9ff; }
+QSlider::groove:horizontal:disabled, QSlider::sub-page:horizontal:disabled { background: #293953; }
+QSlider::handle:horizontal:disabled { background: #52647c; border-color: #697f9b; }
+QScrollArea#sideScrollArea {
+    background: qlineargradient(x1:0,y1:0,x2:0.7,y2:1,
+        stop:0 rgba(47,85,123,188),stop:0.32 rgba(14,31,60,208),
+        stop:0.7 rgba(18,27,63,187),stop:1 rgba(64,50,114,155));
+    border: 1px solid rgba(156,202,255,93); border-top-color: #88c0d7;
+    border-bottom-color: #8179b5; border-radius: 18px;
+}
+QWidget#sidePanelContent, QWidget#sidePanelContent QFrame[card="true"] {
+    background: transparent; border: none; border-radius: 0;
+}
+QWidget#sidePanelContent QLabel[role="metric"] { color: #effaff; font: 600 16px "Consolas"; }
+QWidget#sidePanelContent QPushButton[auroraSection="true"] {
+    text-align: left; color: #e6f2ff; font-size: 16px; font-weight: 600;
+    min-height: 38px; padding: 4px 36px 4px 12px;
+    background: transparent; border: 1px solid transparent;
+    border-top-color: rgba(161,209,255,47); border-radius: 9px;
+}
+QWidget#sidePanelContent QPushButton[auroraSection="true"]:checked {
+    color: #efffff; background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 rgba(55,180,255,34),stop:1 rgba(125,154,255,4));
+}
+QWidget#sidePanelContent QPushButton[auroraSection="true"]:hover { background: rgba(99,195,255,43); }
+QWidget#sidePanelContent QPushButton[auroraSection="true"]:focus { border-color: #82e6ff; }
+QWidget#sidePanelContent QPushButton[auroraSection="true"]:disabled { color: #9efaff; background: #16385b; }
+QWidget#sidePanelContent QPushButton#mediaDetails {
+    font-size: 13px; font-weight: 400; color: #a4eaff; min-height: 22px; padding-left: 0;
+}
+QWidget#sidePanelContent QLineEdit, QWidget#sidePanelContent QComboBox,
+QWidget#sidePanelContent QDoubleSpinBox { min-height: 26px; padding: 2px 6px; }
+QScrollBar:vertical { width: 9px; background: transparent; margin: 2px 0; }
+QScrollBar::handle:vertical { min-height: 32px; background: #516e98; border-radius: 4px; }
+QScrollBar::handle:vertical:hover { background: #75ddfc; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical { height: 0; background: none; }
+QSplitter::handle:horizontal { width: 2px; margin: 8px 5px; background: rgba(159,219,255,52); }
+QToolTip { color: #e9fcff; background: #101f3c; border: 1px solid #638abc; padding: 5px; }

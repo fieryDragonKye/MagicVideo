@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <defs>
+    <linearGradient id="prism" x1="0" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#cbffff"/><stop offset=".43" stop-color="#32e6ff"/><stop offset="1" stop-color="#8667ff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#prism)" stroke="#bcf7ff" stroke-width=".7" fill-rule="evenodd" d="M3 5Q3 0 8 2L28 13Q32 16 28 19L8 30Q3 32 3 27ZM11 10V22L22 16Z"/>
+  <path fill="#dcffff" fill-opacity=".6" d="M4 3L11 10L22 16L28 13L8 2Q5 1 4 3Z"/>
+  <path fill="#90ffff" fill-opacity=".57" d="M3 5L11 10V22L3 27Z"/>
+  <path fill="#b7bbff" fill-opacity=".55" d="M3 27L11 22L28 19L8 30Q4 31 3 27Z"/>
+</svg>

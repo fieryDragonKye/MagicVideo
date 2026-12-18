@@ -1,26 +1,13 @@
 [CmdletBinding()]
 param(
     [switch]$CheckOnly,
-    [switch]$PassThru,
-    [switch]$DarkTitleBar,
-    [switch]$ClassicTitleBar,
-    [switch]$PixelPoints,
-    [switch]$DragDrop
+    [switch]$PassThru
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $candidate = Join-Path $root 'dist\VideoMagic'
-if ($ClassicTitleBar -or ($PSBoundParameters.ContainsKey('DarkTitleBar') -and -not $DarkTitleBar)) {
-    $candidate = Join-Path $root 'builds\internal-indexed-time-preview\Release'
-} elseif ($DragDrop) {
-    $candidate = Join-Path $root 'builds\internal-drag-seek\Release'
-} elseif ($PixelPoints) {
-    $candidate = Join-Path $root 'builds\internal-indexed-pixel-points-caption\Release'
-} elseif ($DarkTitleBar) {
-    $candidate = Join-Path $root 'builds\internal-indexed-dark-title\Release'
-}
 $manifestPath = Join-Path $candidate 'launch-manifest.json'
 
 try {

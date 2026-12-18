@@ -35,7 +35,7 @@ QIcon fullScreenIcon(const QWidget *widget, bool fullScreen)
         ? QStyle::SP_TitleBarNormalButton : QStyle::SP_TitleBarMaxButton).pixmap(16, 16);
     QPainter painter(&pixels);
     painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
-    painter.fillRect(pixels.rect(), QColor(QStringLiteral("#f1e6cf")));
+    painter.fillRect(pixels.rect(), QColor(QStringLiteral("#94f7ff")));
     painter.end();
     return QIcon(pixels);
 }
@@ -55,7 +55,7 @@ public:
         pixmap.setDevicePixelRatio(1.0);
         m_scene.addPixmap(pixmap)->setTransformationMode(Qt::SmoothTransformation);
         setSceneRect(QRectF(QPointF(), QSizeF(image.size())));
-        setBackgroundBrush(QColor(QStringLiteral("#08090a")));
+        setBackgroundBrush(QColor(QStringLiteral("#040c1c")));
         setTransformationAnchor(QGraphicsView::NoAnchor);
         setResizeAnchor(QGraphicsView::AnchorViewCenter);
         viewport()->setCursor(Qt::CrossCursor);
@@ -269,19 +269,40 @@ PixelPointDialog::PixelPointDialog(const QImage &image, qint64 frameNumber, QWid
     setWindowTitle(tr("像素标点"));
     setMinimumSize(480, 360);
     resize(900, 640);
-    setStyleSheet(QStringLiteral(
-        "QDialog#pixelPointDialog { background: #101112; color: #f1e6cf; }"
-        "QLabel, QCheckBox { color: #f1e6cf; }"
-        "QPushButton, QToolButton { background: #23211d; color: #f1e6cf; border: 1px solid #685537;"
-        " border-radius: 4px; padding: 5px 9px; }"
-        "QPushButton:hover, QToolButton:hover, QToolButton:checked { background: #393021; }"
-        "QPushButton:disabled, QToolButton:disabled { color: #9a9386; border-color: #46413a; }"
-        "QPlainTextEdit { background: #08090a; color: #f1e6cf; border: 1px solid #463b2a; }"));
+    setStyleSheet(QStringLiteral(R"(
+        QDialog#pixelPointDialog {
+            background: qlineargradient(x1:0,y1:0,x2:1,y2:0.72,stop:0 #164566,
+                stop:0.36 #0b1d38,stop:0.75 #101934,stop:1 #2a2356);
+        }
+        QLabel, QCheckBox { color: #e2f4ff; background: transparent; }
+        QLabel#pixelFrameInfo { color: #a2f5ff; font-weight: 600; }
+        QGraphicsView#pixelPointView { border: 1px solid #486683; border-top-color: #76b7cd; }
+        QPushButton, QToolButton {
+            color: #e8f8ff; background: rgba(110,185,255,28); padding: 5px 9px;
+            border: 1px solid #486989; border-radius: 8px;
+        }
+        QPushButton:hover, QToolButton:hover { background: #215580; border-color: #8ef4ff; }
+        QPushButton:pressed, QToolButton:pressed { background: #112746; }
+        QPushButton#pixelPointCopy:enabled {
+            color: #071e3c; font-weight: 600; border-color: #a2f6ff;
+            background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #83f6ff,stop:1 #82b5ff);
+        }
+        QPushButton#pixelPointCopy:pressed { background: #4bc3ed; }
+        QPushButton:disabled { color: #99aac5; background: #17243e; border-color: #354665; }
+        QPushButton:focus, QToolButton:focus, QPlainTextEdit:focus { border-color: #adf6ff; }
+        QPlainTextEdit {
+            background: rgba(3,14,37,192); color: #d9f7ff; border: 1px solid #435b83;
+            border-radius: 9px; padding: 4px 7px; font: 14px "Consolas";
+            selection-background-color: #23588d; selection-color: white;
+        }
+    )"));
 
     auto *layout = new QVBoxLayout(this);
     auto *toolbar = new QHBoxLayout;
-    toolbar->addWidget(new QLabel(tr("第 %1 帧 · %2 × %3 px")
-        .arg(frameNumber).arg(image.width()).arg(image.height()), this));
+    auto *frameInfo = new QLabel(tr("第 %1 帧 · %2 × %3 px")
+        .arg(frameNumber).arg(image.width()).arg(image.height()), this);
+    frameInfo->setObjectName(QStringLiteral("pixelFrameInfo"));
+    toolbar->addWidget(frameInfo);
     toolbar->addStretch();
     auto *fit = new QToolButton(this);
     fit->setObjectName(QStringLiteral("pixelPointFit"));

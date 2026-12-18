@@ -28,12 +28,14 @@ inline void applyColors(WId windowId)
     const auto setColor = [window](DWORD attribute, COLORREF color) {
         return SUCCEEDED(DwmSetWindowAttribute(window, attribute, &color, sizeof(color)));
     };
+    constexpr COLORREF caption = RGB(0x08, 0x17, 0x2e);
+    constexpr COLORREF text = RGB(0xef, 0xf8, 0xff);
     HIGHCONTRASTW contrast{};
     contrast.cbSize = sizeof(contrast);
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0)
         && !(contrast.dwFlags & HCF_HIGHCONTRASTON)
-        && setColor(captionColorAttribute, RGB(0x18, 0x19, 0x1b))
-        && setColor(textColorAttribute, RGB(0xf1, 0xe6, 0xcf))) {
+        && setColor(captionColorAttribute, caption)
+        && setColor(textColorAttribute, text)) {
         return;
     }
 
